@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+.worktrees/
+.superpowers/
+.dev.vars
+*.local
+.DS_Store

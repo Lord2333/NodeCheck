@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --nc-canvas: #F7F8FA;
+    --nc-surface: #FFFFFF;
+    --nc-border: #E2E8F0;
+    --nc-ink: #0F172A;
+    --nc-ink-muted: #475569;
+    --nc-accent: #1D4ED8;
+  }
+
+  html,
+  body {
+    background-color: var(--nc-canvas);
+    color: var(--nc-ink);
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  button,
+  [role="button"],
+  a,
+  input,
+  select,
+  textarea {
+    outline-color: var(--nc-accent);
+  }
+}
+
+.font-mono-code {
+  font-family:
+    "JetBrains Mono",
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+}
