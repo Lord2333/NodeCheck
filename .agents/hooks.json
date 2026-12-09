@@ -1,0 +1,30 @@
+{
+  "feishu-task-notify": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I -B ./skills/feishu-notify/scripts/feishu_notify.py hook-pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|swarm|send_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B ./skills/feishu-notify/scripts/feishu_notify.py hook-post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -I -B ./skills/feishu-notify/scripts/feishu_notify.py hook-stop",
+        "timeout": 10
+      }
+    ]
+  }
+}
