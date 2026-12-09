@@ -177,6 +177,32 @@ function getBlockedIpv6Reason(groups: Ipv6Groups): string | null {
   return null;
 }
 
+/**
+ * Returns true if `rawIp` is a valid IPv4 or IPv6 literal falling in a private,
+ * loopback, link-local, CGNAT, multicast, or otherwise reserved range.
+ * Non-IP strings return false (callers should validate IP syntax separately).
+ */
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const trimmed = rawIp.trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  if (trimmed.startsWith('[') || trimmed.includes(':')) {
+    const groups = parseIpv6Groups(trimmed);
+    if (!groups) {
+      return false;
+    }
+    return getBlockedIpv6Reason(groups) !== null;
+  }
+
+  const ipv4 = parseIpv4Octets(trimmed);
+  if (!ipv4) {
+    return false;
+  }
+  return getBlockedIpv4Reason(ipv4) !== null;
+}
+
 export function assertSafePublicUrl(rawUrl: string): URL {
   let url: URL;
   try {

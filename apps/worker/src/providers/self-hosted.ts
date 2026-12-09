@@ -3,6 +3,7 @@ import { createLogger, type Logger, REDACTED, redactSensitive } from '../securit
 import { assertSafePublicUrl, safeFetchWithRedirects, SsrfBlockedError } from '../security/ssrf';
 import {
   type AdapterContext,
+  type CheckType,
   type NormalizedObservation,
   type ObservationErrorClass,
   type PollCheckResult,
@@ -27,6 +28,58 @@ const MAX_ERROR_DETAIL_LEN = 500;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const textEncoder = new TextEncoder();
 const defaultLogger = createLogger('providers.self_hosted');
+
+export interface SelfHostedAgentAvailabilityRow {
+  id: string;
+  probeGroup: string;
+  supportsIpv6: boolean | number;
+  supportsIcmp?: boolean | number;
+  supportsCustomSniTls?: boolean | number;
+  enabled?: boolean | number;
+  online: boolean | number;
+}
+
+/**
+ * Returns the set of probe groups that have at least one enabled, online self-hosted agent
+ * capable of IPv6 (and optionally the requested `checkType`).
+ */
+export function getSelfHostedIpv6AvailableGroups(
+  agents: ReadonlyArray<SelfHostedAgentAvailabilityRow>,
+  checkType?: CheckType,
+): Set<ProbeGroup> {
+  const groups = new Set<ProbeGroup>();
+  for (const agent of agents) {
+    const isEnabled =
+      agent.enabled === undefined ? true : agent.enabled === true || agent.enabled === 1;
+    const isOnline = agent.online === true || agent.online === 1;
+    const hasIpv6 = agent.supportsIpv6 === true || agent.supportsIpv6 === 1;
+    if (!isEnabled || !isOnline || !hasIpv6) {
+      continue;
+    }
+    if (checkType === 'icmp_ping' && (agent.supportsIcmp === false || agent.supportsIcmp === 0)) {
+      continue;
+    }
+    if (
+      checkType === 'tls_sni' &&
+      (agent.supportsCustomSniTls === false || agent.supportsCustomSniTls === 0)
+    ) {
+      continue;
+    }
+    const parsedGroup = ProbeGroupSchema.safeParse(agent.probeGroup);
+    if (parsedGroup.success) {
+      groups.add(parsedGroup.data);
+    }
+  }
+  return groups;
+}
+
+export function hasSelfHostedIpv6AgentForGroup(
+  agents: ReadonlyArray<SelfHostedAgentAvailabilityRow>,
+  group: ProbeGroup,
+  checkType?: CheckType,
+): boolean {
+  return getSelfHostedIpv6AvailableGroups(agents, checkType).has(group);
+}
 
 export interface SelfHostedAgentConfig {
   id: string;
@@ -543,7 +596,10 @@ export class SelfHostedFleetAdapter implements ProbeProviderAdapter {
   }
 
   #resolveEffectiveIpVersion(req: SubmitCheckRequest): 4 | 6 | 'auto' {
-    const explicit = req.ipVersion ?? req.probeSelection?.ipVersion;
+    const explicit =
+      req.ipVersion === 4 || req.ipVersion === 6
+        ? req.ipVersion
+        : req.probeSelection?.ipVersion;
     if (explicit === 4 || explicit === 6) {
       return explicit;
     }
@@ -631,7 +687,9 @@ export class SelfHostedFleetAdapter implements ProbeProviderAdapter {
     if (selected.length === 0) {
       throw new ProviderError(
         'PROBE_UNAVAILABLE',
-        'No online self-hosted agents match the requested probe selection',
+        effectiveIpVersion === 6
+          ? 'No online IPv6-capable self-hosted agents match the requested probe selection'
+          : 'No online self-hosted agents match the requested probe selection',
         { providerType: 'self_hosted' },
       );
     }

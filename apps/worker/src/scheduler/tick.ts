@@ -1,10 +1,15 @@
 import {
   CheckTypeSchema,
+  IpProtocolSchema,
+  IpProtocolSourceSchema,
+  IpVersionOverrideSchema,
   PollingConfigSchema,
   StagesConfigSchema,
   ThresholdsSchema,
   type CheckType,
+  type DualStackPolicy,
   type PollingConfig,
+  type ProbeSelection,
   type StageProviderEntry,
   type StagesConfig,
   type Thresholds,
@@ -21,6 +26,7 @@ import {
   outboxEvents,
   providerAccounts,
 } from '../db/schema';
+import { SubrequestBudget } from '../dns/doh';
 import { RULE_VERSION } from '../engine/rollup';
 import {
   checkProviderBudgetAndCircuit,
@@ -29,11 +35,15 @@ import {
 } from '../providers/registry';
 import {
   buildTargetSpec,
+  canonicalizeProbeSelection,
   chunkArray,
   chunkTasksBySubrequestBudget,
   dispatchOutboxRows,
   estimateTaskSubrequests,
   handleFinalizeBatch,
+  intersectIpVersions,
+  isSubrequestLimitError,
+  loadIpv6RoutingContext,
   loadRuntimeSettings,
   MAX_EFFECTIVE_SUBREQUESTS_PER_CHUNK,
   mergeAndFilterStageEntries,
@@ -41,6 +51,11 @@ import {
   parseBatchSnapshot,
   POLL_DUE_TOLERANCE_MS,
   pollTaskItems,
+  refreshNodesDoh,
+  resolveEffectiveDualStackPolicy,
+  resolveNodeEffectiveIpVersionsForBatch,
+  resolveNodeTargetIpForVersion,
+  routeTaskForIpVersion,
   sanitizeErrorMessage,
   type BatchNodeSnapshot,
   type BatchSnapshot,
@@ -51,6 +66,7 @@ import {
   type PollBatchTaskItem,
   type QueueFinalizeBatchPayload,
   type QueueSubmitChunkPayload,
+  type TargetSpec,
 } from '../queue/handlers';
 import { sha256Hex } from '../security/crypto';
 import { createLogger } from '../security/redact';
@@ -67,12 +83,20 @@ import {
   type MaintenanceSummary,
 } from './maintenance';
 
-const D1_TASK_INSERT_CHUNK_SIZE = 4; // 4 * 22 cols = 88 (< 100 D1 param limit)
+const D1_TASK_INSERT_CHUNK_SIZE = 4; // 4 * 24 cols = 96 (< 100 D1 param limit)
 const D1_OUTBOX_INSERT_CHUNK_SIZE = 10; // 10 * 9 cols = 90 (< 100 D1 param limit)
 const D1_IN_CHUNK_SIZE = 50;
 const OUTBOX_DISPATCH_LIMIT = 50;
 const QUEUE_SAVER_SCAN_LIMIT = 60;
 const DEADLINE_BATCH_SCAN_LIMIT = 20;
+
+// Spec §2: Shared 32-subrequest budget across every single Cron minute tick invocation
+export const CRON_SHARED_SUBREQUEST_LIMIT = 32;
+export const CRON_QUEUE_SAVER_POLL_MAX_SUBREQUESTS = 20;
+export const CRON_PRE_BATCH_DOH_MAX_HOSTS = 6;
+export const CRON_IDLE_DOH_MAX_HOSTS = 4;
+export const CRON_IDLE_DOH_BUDGET_THRESHOLD = 24;
+export const CRON_SUBSCRIPTION_SYNC_BUDGET_THRESHOLD = 26;
 
 const defaultLogger = createLogger('scheduler.tick');
 
@@ -93,6 +117,8 @@ export interface TickSummary {
   outboxFailed: number;
   queueSaverPolled: number;
   batchesTimedOut: number;
+  dohHostsRefreshed: number;
+  subrequestsUsed: number;
   subscriptionsSynced: number;
   morningDigestsSent: number;
   systemAlertsSent: number;
@@ -179,6 +205,23 @@ function parseNodeTags(rawJson: string | null | undefined): string[] {
   }
 }
 
+function parsePortArray(rawJson: string | null | undefined): number[] {
+  if (!rawJson) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(
+      (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535,
+    );
+  } catch {
+    return [];
+  }
+}
+
 function nodeMatchesSelector(node: NodeRow, selector: TargetSelector): boolean {
   if (node.enabled !== 1 || node.sourceStatus !== 'active') {
     return false;
@@ -205,6 +248,9 @@ function nodeMatchesSelector(node: NodeRow, selector: TargetSelector): boolean {
 }
 
 function toBatchNodeSnapshot(node: NodeRow): BatchNodeSnapshot {
+  const parsedOverride = IpVersionOverrideSchema.safeParse(node.ipVersionOverride);
+  const parsedProto = IpProtocolSchema.safeParse(node.detectedIpProtocol);
+  const parsedSource = IpProtocolSourceSchema.safeParse(node.ipProtocolSource);
   return {
     id: node.id,
     name: node.name,
@@ -213,6 +259,13 @@ function toBatchNodeSnapshot(node: NodeRow): BatchNodeSnapshot {
     sni: node.sni,
     endpointKey: node.endpointKey,
     probeCapability: node.probeCapability === 'udp_unsupported' ? 'udp_unsupported' : 'tcp_supported',
+    tags: parseNodeTags(node.tagsJson),
+    ipVersionOverride: parsedOverride.success ? parsedOverride.data : 'auto',
+    detectedIpProtocol: parsedProto.success ? parsedProto.data : 'unknown',
+    ipProtocolSource: parsedSource.success ? parsedSource.data : 'unknown',
+    dnsResolvedIpv4: parseNodeTags(node.dnsResolvedIpv4Json),
+    dnsResolvedIpv6: parseNodeTags(node.dnsResolvedIpv6Json),
+    auxDiagnosticPorts: parsePortArray(node.auxDiagnosticPortsJson),
   };
 }
 
@@ -290,11 +343,24 @@ async function loadProvidersByIds(
   return map;
 }
 
+function createBudgetedFetch(
+  budget: SubrequestBudget,
+  baseFetch: typeof fetch = fetch,
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    if (!budget.consume(1)) {
+      throw new Error('Too many subrequests: Cron shared subrequest budget exhausted');
+    }
+    return await baseFetch(input, init);
+  }) as typeof fetch;
+}
+
 interface BuiltBatchArtifacts {
   batchId: string;
   batchInsert: typeof checkBatches.$inferInsert;
   tasks: CheckTaskInsert[];
   outboxRows: OutboxEventInsert[];
+  executableTaskCount: number;
 }
 
 async function buildBatchArtifacts(
@@ -313,70 +379,213 @@ async function buildBatchArtifacts(
     pollingConfig: PollingConfig;
     thresholds: Thresholds;
     notificationPolicyId: string | null;
-    availableInitialEntries: StageProviderEntry[];
+    initialEntries: StageProviderEntry[];
+    allowedProviderIds: ReadonlySet<string>;
     selectedNodes: BatchNodeSnapshot[];
     controlTargets: BatchSnapshot['controlTargets'];
+    defaultDualStackPolicy: DualStackPolicy;
+    ipv6FallbackProviderIds: readonly string[];
   },
 ): Promise<BuiltBatchArtifacts> {
   const batchId = `batch_${crypto.randomUUID()}`;
   const deadlineAt = params.nowMs + params.pollingConfig.deadlineSec * 1000;
 
   const mergedTemplates = mergeAndFilterStageEntries(
-    params.availableInitialEntries,
+    params.initialEntries,
     params.enabledCheckTypes,
   );
-
-  const providerMap = await loadProvidersByIds(
-    db,
-    mergedTemplates.map((t) => t.providerAccountId),
+  const effectiveDualStackPolicy = resolveEffectiveDualStackPolicy(
+    params.thresholds.dualStackPolicy,
+    params.defaultDualStackPolicy,
   );
 
   const tcpNodes = params.selectedNodes.filter((n) => n.probeCapability === 'tcp_supported');
+  const effectiveVersionsByNodeId = new Map<string, Array<4 | 6>>();
+  let hasAnyIpv6Node = false;
+  for (const node of tcpNodes) {
+    const versions = resolveNodeEffectiveIpVersionsForBatch(node, effectiveDualStackPolicy);
+    effectiveVersionsByNodeId.set(node.id, versions);
+    if (versions.includes(6)) {
+      hasAnyIpv6Node = true;
+    }
+  }
+
+  const primaryProviderIds = [...new Set(mergedTemplates.map((t) => t.providerAccountId))];
+  const routingCtx = await loadIpv6RoutingContext(
+    db,
+    primaryProviderIds,
+    params.ipv6FallbackProviderIds,
+    params.nowMs,
+    params.allowedProviderIds,
+    { skipCatalogAndAgents: !hasAnyIpv6Node },
+  );
+
   const tasks: CheckTaskInsert[] = [];
   const chunkables: ChunkableTask[] = [];
   const dedupSet = new Set<string>();
+  const routedExecutableCountByNode = new Map<string, number>();
+  const unroutableIpv6CandidateByNode = new Map<
+    string,
+    {
+      providerAccountId: string;
+      checkType: CheckType;
+      spec: TargetSpec;
+      probeSelection: ProbeSelection;
+      resolvedTargetIp: string | null;
+    }
+  >();
 
   for (const tpl of mergedTemplates) {
-    const account = providerMap.get(tpl.providerAccountId);
-    if (!account) {
-      continue;
-    }
+    const primaryRoutingAcc = routingCtx.accountsById.get(tpl.providerAccountId);
+    const primaryAllowed = params.allowedProviderIds.has(tpl.providerAccountId);
+
     for (const node of tcpNodes) {
-      const spec = buildTargetSpec(node, tpl.checkType);
-      const dedupKey = `${tpl.providerAccountId}|${spec.targetKey}|${tpl.checkType}|primary|${tpl.canonicalSelection}`;
-      if (dedupSet.has(dedupKey)) {
+      const nodeVersions = effectiveVersionsByNodeId.get(node.id) ?? [];
+      if (nodeVersions.length === 0) {
+        // Strict unknown protection (Spec §6.1): never silently probe IPv4
         continue;
       }
-      dedupSet.add(dedupKey);
-      const idempotencyKey = await sha256Hex(`${batchId}|${dedupKey}`);
-      const taskId = `task_${crypto.randomUUID()}`;
 
-      tasks.push({
-        id: taskId,
-        batchId,
-        providerAccountId: tpl.providerAccountId,
-        targetKey: spec.targetKey,
-        checkType: tpl.checkType,
-        phase: 'primary',
-        targetHost: spec.targetHost,
-        targetPort: spec.targetPort,
-        targetSni: spec.targetSni,
-        probeSelectionJson: JSON.stringify(tpl.probeSelection),
-        idempotencyKey,
-        stage: 'pending_submit',
-        deadlineAt,
-        updatedAt: params.nowMs,
-      });
+      const targetVersions = intersectIpVersions(nodeVersions, tpl.probeSelection.ipVersion);
+      if (targetVersions.length === 0) {
+        continue;
+      }
 
-      chunkables.push({
-        id: taskId,
-        estimatedSubrequests: estimateTaskSubrequests(account.providerType, tpl.probeSelection),
-      });
+      const spec = buildTargetSpec(node, tpl.checkType);
+      for (const targetIpVersion of targetVersions) {
+        if (targetIpVersion === 4 && !primaryAllowed) {
+          continue;
+        }
+        const resolvedTargetIp = resolveNodeTargetIpForVersion(node, targetIpVersion);
+        const routedSpecs = routeTaskForIpVersion(
+          {
+            providerAccountId: tpl.providerAccountId,
+            checkType: tpl.checkType,
+            targetHost: spec.targetHost,
+            targetPort: spec.targetPort,
+            targetSni: spec.targetSni,
+            targetIpVersion,
+            resolvedTargetIp,
+            probeSelection: tpl.probeSelection,
+          },
+          primaryRoutingAcc,
+          routingCtx.fallbackAccounts,
+          routingCtx.probeCatalogByAccount,
+          routingCtx.selfHostedAgentsByAccount,
+        );
+
+        if (routedSpecs.length === 0) {
+          if (
+            targetIpVersion === 6 &&
+            primaryAllowed &&
+            !unroutableIpv6CandidateByNode.has(node.id)
+          ) {
+            unroutableIpv6CandidateByNode.set(node.id, {
+              providerAccountId: tpl.providerAccountId,
+              checkType: tpl.checkType,
+              spec,
+              probeSelection: tpl.probeSelection,
+              resolvedTargetIp,
+            });
+          }
+          continue;
+        }
+
+        for (const routed of routedSpecs) {
+          const routedAccount = routingCtx.rawAccountsById.get(routed.providerAccountId);
+          if (!routedAccount) {
+            continue;
+          }
+          const routedCanonical = canonicalizeProbeSelection(routed.probeSelection);
+          const dedupKey = `${routed.providerAccountId}|${spec.targetKey}|${routed.checkType}|primary|${routed.targetIpVersion}|${routedCanonical}`;
+          if (dedupSet.has(dedupKey)) {
+            continue;
+          }
+          dedupSet.add(dedupKey);
+          const idempotencyKey = await sha256Hex(`${batchId}|${dedupKey}`);
+          const taskId = `task_${crypto.randomUUID()}`;
+
+          tasks.push({
+            id: taskId,
+            batchId,
+            providerAccountId: routed.providerAccountId,
+            targetKey: spec.targetKey,
+            checkType: routed.checkType,
+            phase: 'primary',
+            targetHost: spec.targetHost,
+            targetPort: spec.targetPort,
+            targetSni: spec.targetSni,
+            targetIpVersion: routed.targetIpVersion,
+            resolvedTargetIp: routed.resolvedTargetIp ?? null,
+            probeSelectionJson: JSON.stringify(routed.probeSelection),
+            idempotencyKey,
+            stage: 'pending_submit',
+            deadlineAt,
+            updatedAt: params.nowMs,
+          });
+
+          chunkables.push({
+            id: taskId,
+            estimatedSubrequests: estimateTaskSubrequests(
+              routedAccount.providerType,
+              routed.probeSelection,
+            ),
+          });
+          routedExecutableCountByNode.set(
+            node.id,
+            (routedExecutableCountByNode.get(node.id) ?? 0) + 1,
+          );
+        }
+      }
+    }
+  }
+
+  // Spec §6.2.3.4: For pure-IPv6 nodes where ALL candidates lack IPv6 capability, do NOT dispatch
+  // upstream — emit a terminal PROBE_UNAVAILABLE task so finalize marks check_error_indeterminate.
+  let preFailedTasks = 0;
+  for (const node of tcpNodes) {
+    const nodeVersions = effectiveVersionsByNodeId.get(node.id) ?? [];
+    if (
+      nodeVersions.length === 1 &&
+      nodeVersions[0] === 6 &&
+      (routedExecutableCountByNode.get(node.id) ?? 0) === 0
+    ) {
+      const candidate = unroutableIpv6CandidateByNode.get(node.id);
+      if (candidate) {
+        const canonical = canonicalizeProbeSelection(candidate.probeSelection);
+        const dedupKey = `${candidate.providerAccountId}|${candidate.spec.targetKey}|${candidate.checkType}|primary|6|${canonical}|unavail`;
+        if (!dedupSet.has(dedupKey)) {
+          dedupSet.add(dedupKey);
+          const idempotencyKey = await sha256Hex(`${batchId}|${dedupKey}`);
+          tasks.push({
+            id: `task_${crypto.randomUUID()}`,
+            batchId,
+            providerAccountId: candidate.providerAccountId,
+            targetKey: candidate.spec.targetKey,
+            checkType: candidate.checkType,
+            phase: 'primary',
+            targetHost: candidate.spec.targetHost,
+            targetPort: candidate.spec.targetPort,
+            targetSni: candidate.spec.targetSni,
+            targetIpVersion: 6,
+            resolvedTargetIp: candidate.resolvedTargetIp,
+            probeSelectionJson: JSON.stringify(candidate.probeSelection),
+            idempotencyKey,
+            stage: 'provider_error',
+            errorCode: 'PROBE_UNAVAILABLE',
+            errorMessage:
+              '该节点为 IPv6 节点，请配置支持 IPv6 的自建探针、Globalping 或在宝塔账号中标记 IPv6 探针',
+            deadlineAt,
+            updatedAt: params.nowMs,
+          });
+          preFailedTasks += 1;
+        }
+      }
     }
   }
 
   const outboxRows: OutboxEventInsert[] = [];
-  if (tasks.length > 0) {
+  if (chunkables.length > 0) {
     const submitChunks = chunkTasksBySubrequestBudget(
       chunkables,
       params.pollingConfig.chunkSize,
@@ -401,7 +610,7 @@ async function buildBatchArtifacts(
       });
     }
   } else {
-    // All selected nodes are udp_unsupported (or no executable tasks) -> finalize directly
+    // All selected nodes are udp_unsupported, unknown DoH-pending, or unroutable IPv6 -> finalize directly
     const payload: QueueFinalizeBatchPayload = {
       type: 'queue_finalize_batch',
       batchId,
@@ -427,6 +636,8 @@ async function buildBatchArtifacts(
     thresholds: params.thresholds,
     notificationPolicyId: params.notificationPolicyId,
     controlTargets: params.controlTargets,
+    defaultDualStackPolicy: params.defaultDualStackPolicy,
+    ipv6FallbackProviderIds: [...params.ipv6FallbackProviderIds],
     nodes: params.selectedNodes,
   };
 
@@ -443,13 +654,19 @@ async function buildBatchArtifacts(
     snapshotJson: JSON.stringify(snapshot),
     totalTasks: tasks.length,
     completedTasks: 0,
-    failedTasks: 0,
+    failedTasks: preFailedTasks,
     deadlineAt,
     startedAt: params.nowMs,
     finishedAt: null,
   };
 
-  return { batchId, batchInsert, tasks, outboxRows };
+  return {
+    batchId,
+    batchInsert,
+    tasks,
+    outboxRows,
+    executableTaskCount: chunkables.length,
+  };
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
@@ -570,13 +787,16 @@ async function markDailyMaintenanceCompleted(
 }
 
 /**
- * Single-Cron minute scheduler loop (`* * * * *`, Spec Section 9.1 & 5.2):
- * 1. Atomic provider recovery (`daily_budget`/`circuit_open`) & directional UTC credit rollover.
- * 2. Due plan scan with `overlap_policy`, `missed_run_policy = 'coalesce_once'`, provider guards,
- *    endpoint deduplication, adaptive subrequest chunking, and atomic `db.batch()` persistence.
- * 3. Transactional outbox dispatch to `CHECK_QUEUE`.
- * 4. Queue-saver polling advancement (`<= 30` subrequests, concurrency `<= 4`) & batch deadline enforcement.
- * 5. Daily UTC 03:00 rollup (`node_daily_stats`) & `LIMIT 2000` tiered retention cleanup.
+ * Single-Cron minute scheduler loop (`* * * * *`, Spec V0.2.1 Section 2 & 6):
+ * Enforces a strict shared 32-subrequest budget across the entire invocation:
+ * 1. Atomic provider recovery, Outbox dispatch & batch deadline enforcement (0 `fetch`).
+ * 2. Queue-saver polling advancement (capped at <= 20 subrequests from shared budget).
+ * 3. Due plan scan with pre-batch DoH refresh (<= 6 unique domain hosts = <= 12 `fetch`),
+ *    per-node `paused_budget` IPv6 fallback rescue, and immediate outbox dispatch (0 `fetch`).
+ * 4. Idle background DoH refresh (ONLY when `budget.used < 24`, <= 4 unique domain hosts).
+ * 5. Daily UTC 03:00 rollup & tiered retention cleanup (0 `fetch`).
+ * 6. Bounded background workflows: subscription auto-sync (ONLY when `budget.used < 26`),
+ *    quiet-hours morning digest, and system alerts — all guarded by the shared 32-subrequest cap.
  */
 export async function runMinuteTick(
   env: Cloudflare.Env,
@@ -586,6 +806,8 @@ export async function runMinuteTick(
   const db = createDb(env.DB);
   const logger = opts?.logger ?? defaultLogger;
   const effectiveOpts: EngineExecutionOptions = { ...opts, nowMs, logger };
+  const budget = new SubrequestBudget(CRON_SHARED_SUBREQUEST_LIMIT);
+  const budgetedFetch = createBudgetedFetch(budget, opts?.fetchImpl ?? fetch);
 
   const summary: TickSummary = {
     nowMs,
@@ -599,6 +821,8 @@ export async function runMinuteTick(
     outboxFailed: 0,
     queueSaverPolled: 0,
     batchesTimedOut: 0,
+    dohHostsRefreshed: 0,
+    subrequestsUsed: 0,
     subscriptionsSynced: 0,
     morningDigestsSent: 0,
     systemAlertsSent: 0,
@@ -609,7 +833,7 @@ export async function runMinuteTick(
   const todayUtc = formatUtcDate(nowMs);
 
   // -------------------------------------------------------------------------
-  // Step 1: Atomic provider recovery & directional UTC daily rollover
+  // Step 1a: Atomic provider recovery & directional UTC daily rollover (0 fetch)
   // -------------------------------------------------------------------------
   try {
     const resumed = await db
@@ -665,9 +889,185 @@ export async function runMinuteTick(
   }
 
   // -------------------------------------------------------------------------
-  // Step 2: Due plan scan (coalesce_once, overlap_policy, dedup, adaptive chunks)
+  // Step 1b: Pre-existing Outbox dispatch & batch deadline enforcement (0 fetch)
+  // -------------------------------------------------------------------------
+  const dispatchPendingOutbox = async (stepLabel: string): Promise<void> => {
+    try {
+      const staleBefore = nowMs - OUTBOX_CLAIM_LEASE_MS;
+      const pendingOutbox = await db
+        .select()
+        .from(outboxEvents)
+        .where(
+          sql`(${outboxEvents.status} = 'pending' OR (${outboxEvents.status} = 'dispatching' AND (${outboxEvents.dispatchedAt} IS NULL OR ${outboxEvents.dispatchedAt} <= ${staleBefore})))`,
+        )
+        .orderBy(asc(outboxEvents.createdAt))
+        .limit(OUTBOX_DISPATCH_LIMIT)
+        .all();
+
+      const dispatchRes = await dispatchOutboxRows(db, env, pendingOutbox, nowMs, logger);
+      summary.outboxDispatched += dispatchRes.dispatched;
+      summary.outboxFailed += dispatchRes.failed;
+      summary.errors.push(...dispatchRes.errors);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      summary.errors.push(`${stepLabel}: ${msg}`);
+      logger.error(`${stepLabel} failed`, { error: msg });
+    }
+  };
+
+  await dispatchPendingOutbox('step1b_outbox_dispatch');
+
+  // -------------------------------------------------------------------------
+  // Step 2: Queue-saver polling advancement (<= 20 subrequests from shared budget)
+  // -------------------------------------------------------------------------
+  try {
+    const dueQueueSaverRows = await db
+      .select({
+        task: checkTasks,
+        batch: checkBatches,
+      })
+      .from(checkTasks)
+      .innerJoin(checkBatches, eq(checkBatches.id, checkTasks.batchId))
+      .where(
+        and(
+          eq(checkTasks.stage, 'polling'),
+          isNotNull(checkTasks.nextPollAt),
+          lte(checkTasks.nextPollAt, nowMs + POLL_DUE_TOLERANCE_MS),
+          sql`(${checkTasks.leaseExpiresAt} IS NULL OR ${checkTasks.leaseExpiresAt} <= ${nowMs})`,
+          inArray(checkBatches.status, ['queued', 'running']),
+          sql`json_valid(${checkBatches.snapshotJson}) = 1`,
+          sql`json_extract(${checkBatches.snapshotJson}, '$.pollingConfig.queueSaverMode') = 1`,
+        ),
+      )
+      .orderBy(asc(checkTasks.nextPollAt))
+      .limit(QUEUE_SAVER_SCAN_LIMIT)
+      .all();
+
+    if (dueQueueSaverRows.length > 0 && budget.remaining() > 0) {
+      const providerMap = await loadProvidersByIds(
+        db,
+        dueQueueSaverRows.map((r) => r.task.providerAccountId),
+      );
+
+      const snapshotCache = new Map<string, BatchSnapshot>();
+      const budgetedItems: PollBatchTaskItem[] = [];
+      let estimatedPollCost = 0;
+      const pollBudgetCap = Math.min(CRON_QUEUE_SAVER_POLL_MAX_SUBREQUESTS, budget.remaining());
+
+      for (const { task, batch } of dueQueueSaverRows) {
+        let snapshot = snapshotCache.get(batch.id);
+        if (!snapshot) {
+          snapshot = parseBatchSnapshot(batch.snapshotJson);
+          snapshotCache.set(batch.id, snapshot);
+        }
+        if (!snapshot.pollingConfig.queueSaverMode) {
+          continue;
+        }
+
+        const provider = providerMap.get(task.providerAccountId);
+        let probeSel = {};
+        try {
+          probeSel = JSON.parse(task.probeSelectionJson);
+        } catch {
+          probeSel = {};
+        }
+        const cost = estimateTaskSubrequests(provider?.providerType ?? 'globalping', probeSel);
+        if (estimatedPollCost + cost > pollBudgetCap) {
+          if (budgetedItems.length > 0) {
+            break;
+          }
+          continue;
+        }
+        budgetedItems.push({ task, batch, snapshot });
+        estimatedPollCost += cost;
+      }
+
+      if (budgetedItems.length > 0) {
+        let step2RealFetches = 0;
+        let step2OverrideCalls = 0;
+        const basePollFetch = opts?.fetchImpl ?? fetch;
+
+        const pollFetchImpl: typeof fetch = (async (
+          input: RequestInfo | URL,
+          init?: RequestInit,
+        ): Promise<Response> => {
+          if (step2RealFetches + step2OverrideCalls >= pollBudgetCap || !budget.consume(1)) {
+            throw new Error('Too many subrequests: Step 2 queue-saver polling budget exhausted');
+          }
+          step2RealFetches += 1;
+          return await basePollFetch(input, init);
+        }) as typeof fetch;
+
+        const wrappedAdapterOverride =
+          opts?.adapterOverride && typeof opts.adapterOverride.pollResult === 'function'
+            ? {
+                ...opts.adapterOverride,
+                pollResult: async (
+                  ctx: Parameters<NonNullable<typeof opts.adapterOverride.pollResult>>[0],
+                  externalTaskId: string,
+                ) => {
+                  if (step2RealFetches + step2OverrideCalls >= pollBudgetCap || !budget.consume(1)) {
+                    throw new Error(
+                      'Too many subrequests: Step 2 queue-saver polling budget exhausted',
+                    );
+                  }
+                  step2OverrideCalls += 1;
+                  return await opts.adapterOverride!.pollResult!(ctx, externalTaskId);
+                },
+              }
+            : opts?.adapterOverride;
+
+        const pollOpts: EngineExecutionOptions = {
+          ...effectiveOpts,
+          fetchImpl: pollFetchImpl,
+          ...(wrappedAdapterOverride !== undefined ? { adapterOverride: wrappedAdapterOverride } : {}),
+        };
+
+        try {
+          const pollRes = await pollTaskItems(env, budgetedItems, pollOpts);
+          summary.queueSaverPolled = pollRes.polledCount;
+
+          // Fallback charge only if a custom adapterFactory bypassed both fetchImpl and adapterOverride
+          if (
+            step2RealFetches === 0 &&
+            step2OverrideCalls === 0 &&
+            pollRes.polledCount > 0 &&
+            opts?.adapterFactory
+          ) {
+            const fallbackCharge = Math.min(
+              pollRes.polledCount,
+              pollBudgetCap,
+              budget.remaining(),
+            );
+            if (fallbackCharge > 0) {
+              budget.consume(fallbackCharge);
+            }
+          }
+        } catch (pollErr) {
+          if (isSubrequestLimitError(pollErr)) {
+            logger.info('Step 2 queue-saver polling stopped at shared subrequest cap', {
+              step2RealFetches,
+              step2OverrideCalls,
+              pollBudgetCap,
+              budgetUsed: budget.used,
+            });
+          } else {
+            throw pollErr;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    const msg = sanitizeErrorMessage(err);
+    summary.errors.push(`step2_queue_saver_poll: ${msg}`);
+    logger.error('Step 2 queue-saver polling failed', { error: msg });
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 3: Due plan scan + pre-batch DoH refresh (<= 6 unique hosts = <= 12 fetch)
   // -------------------------------------------------------------------------
   const runtimeSettings = await loadRuntimeSettings(db);
+  let preBatchDohHostsRefreshed = 0;
 
   // Initialize any enabled plans missing next_run_at_utc
   try {
@@ -689,8 +1089,50 @@ export async function runMinuteTick(
       }
     }
   } catch (err) {
-    summary.errors.push(`step2_init_plans: ${sanitizeErrorMessage(err)}`);
+    summary.errors.push(`step3_init_plans: ${sanitizeErrorMessage(err)}`);
   }
+
+  const recordPausedPlanSkip = async (
+    plan: CheckPlanRow,
+    nextRunAtUtc: number,
+    unavailableProviders: ReadonlyArray<{ providerAccountId: string; reason: string }>,
+  ): Promise<void> => {
+    await db
+      .update(checkPlans)
+      .set({ nextRunAtUtc, updatedAt: nowMs })
+      .where(eq(checkPlans.id, plan.id));
+    await recordPausedBudgetAuditOncePerUtcDay(db, plan, unavailableProviders, nowMs);
+    if (budget.remaining() > 0) {
+      try {
+        const alertRes = await triggerSystemAlertOncePerUtcDay(
+          db,
+          env,
+          {
+            kind: 'provider_quota_exhausted',
+            title: `巡检计划因配额/熔断暂停（${plan.name}）`,
+            message: `计划「${plan.name}」配置的所有首轮探针供应商当前均不可用，本轮已跳过并进入 paused_budget 状态。`,
+            severity: 'warning',
+            sourceId: plan.id,
+            details: {
+              planId: plan.id,
+              unavailableCount: unavailableProviders.length,
+              reasons: unavailableProviders
+                .map((p) => `${p.providerAccountId}:${p.reason}`)
+                .join(', '),
+            },
+          },
+          `paused_budget:${plan.id}`,
+          nowMs,
+          { fetchImpl: budgetedFetch, emailBinding: opts?.emailBinding, logger },
+        );
+        summary.systemAlertsSent += alertRes.sent;
+        summary.errors.push(...alertRes.errors);
+      } catch (alertErr) {
+        summary.errors.push(`paused_budget_alert(${plan.id}): ${sanitizeErrorMessage(alertErr)}`);
+      }
+    }
+    summary.plansSkippedPaused++;
+  };
 
   try {
     const duePlans = await db
@@ -781,50 +1223,74 @@ export async function runMinuteTick(
           allowedProviderIds.has(e.providerAccountId),
         );
 
-        // If ALL configured primary providers are paused/unavailable -> skip & record max 1 paused_budget audit/UTC day
-        if (initialEntries.length > 0 && availableInitialEntries.length === 0) {
-          await db
-            .update(checkPlans)
-            .set({ nextRunAtUtc, updatedAt: nowMs })
-            .where(eq(checkPlans.id, plan.id));
-          await recordPausedBudgetAuditOncePerUtcDay(db, plan, unavailableProviders, nowMs);
-          try {
-            const alertRes = await triggerSystemAlertOncePerUtcDay(
-              db,
-              env,
-              {
-                kind: 'provider_quota_exhausted',
-                title: `巡检计划因配额/熔断暂停（${plan.name}）`,
-                message: `计划「${plan.name}」配置的所有首轮探针供应商当前均不可用，本轮已跳过并进入 paused_budget 状态。`,
-                severity: 'warning',
-                sourceId: plan.id,
-                details: {
-                  planId: plan.id,
-                  unavailableCount: unavailableProviders.length,
-                  reasons: unavailableProviders
-                    .map((p) => `${p.providerAccountId}:${p.reason}`)
-                    .join(', '),
-                },
-              },
-              `paused_budget:${plan.id}`,
-              nowMs,
-              { fetchImpl: opts?.fetchImpl, emailBinding: opts?.emailBinding, logger },
-            );
-            summary.systemAlertsSent += alertRes.sent;
-            summary.errors.push(...alertRes.errors);
-          } catch (alertErr) {
-            summary.errors.push(`paused_budget_alert(${plan.id}): ${sanitizeErrorMessage(alertErr)}`);
-          }
-          summary.plansSkippedPaused++;
+        const allPrimaryUnavailable =
+          initialEntries.length > 0 && availableInitialEntries.length === 0;
+        if (allPrimaryUnavailable && runtimeSettings.ipv6FallbackProviderIds.length === 0) {
+          await recordPausedPlanSkip(plan, nextRunAtUtc, unavailableProviders);
           continue;
         }
 
         const matchingNodes = await selectActiveNodes(db, plan.targetSelectorJson);
         if (matchingNodes.length === 0) {
-          await db
-            .update(checkPlans)
-            .set({ nextRunAtUtc, updatedAt: nowMs })
-            .where(eq(checkPlans.id, plan.id));
+          if (allPrimaryUnavailable) {
+            await recordPausedPlanSkip(plan, nextRunAtUtc, unavailableProviders);
+          } else {
+            await db
+              .update(checkPlans)
+              .set({ nextRunAtUtc, updatedAt: nowMs })
+              .where(eq(checkPlans.id, plan.id));
+          }
+          continue;
+        }
+
+        // Spec §2 & §6.1: Pre-batch DoH refresh up to 6 unique domain hosts across due plans
+        let effectiveMatchingNodes = matchingNodes;
+        const remainingPreBatchHosts = CRON_PRE_BATCH_DOH_MAX_HOSTS - preBatchDohHostsRefreshed;
+        if (remainingPreBatchHosts > 0 && budget.remaining() >= 2) {
+          const dohRes = await refreshNodesDoh(db, matchingNodes, {
+            budget,
+            maxUniqueHosts: remainingPreBatchHosts,
+            endpoints: runtimeSettings.dohEndpoints,
+            defaultTtlSec: runtimeSettings.dnsCacheDefaultTtlSec,
+            nowMs,
+            fetchImpl: opts?.dohFetch ?? opts?.fetchImpl,
+            logger,
+          });
+          preBatchDohHostsRefreshed += dohRes.refreshedHostCount;
+          summary.dohHostsRefreshed += dohRes.refreshedHostCount;
+          if (dohRes.updatedNodesById.size > 0) {
+            effectiveMatchingNodes = matchingNodes.map(
+              (n) => dohRes.updatedNodesById.get(n.id) ?? n,
+            );
+          }
+        }
+
+        const artifacts = await buildBatchArtifacts(db, {
+          planId: plan.id,
+          planName: plan.name,
+          triggerType: 'schedule',
+          mutateHysteresis: true,
+          sendNotifications: true,
+          scheduledForUtc,
+          nowMs,
+          checkStrategy,
+          enabledCheckTypes,
+          stagesConfig,
+          pollingConfig,
+          thresholds,
+          notificationPolicyId: plan.notificationPolicyId ?? null,
+          initialEntries,
+          allowedProviderIds,
+          selectedNodes: effectiveMatchingNodes.map(toBatchNodeSnapshot),
+          controlTargets: runtimeSettings.controlTargets,
+          defaultDualStackPolicy: runtimeSettings.defaultDualStackPolicy,
+          ipv6FallbackProviderIds: runtimeSettings.ipv6FallbackProviderIds,
+        });
+
+        // Spec §6.2.3.3: If primary providers are paused and IPv6 fallback produced 0 executable tasks,
+        // skip as paused_budget; if IPv6 fallback rescued executable tasks, proceed with the batch!
+        if (allPrimaryUnavailable && artifacts.executableTaskCount === 0) {
+          await recordPausedPlanSkip(plan, nextRunAtUtc, unavailableProviders);
           continue;
         }
 
@@ -843,25 +1309,6 @@ export async function runMinuteTick(
             .all();
           activeBatchIdsToCancel = activeBatches.map((b) => b.id);
         }
-
-        const artifacts = await buildBatchArtifacts(db, {
-          planId: plan.id,
-          planName: plan.name,
-          triggerType: 'schedule',
-          mutateHysteresis: true,
-          sendNotifications: true,
-          scheduledForUtc,
-          nowMs,
-          checkStrategy,
-          enabledCheckTypes,
-          stagesConfig,
-          pollingConfig,
-          thresholds,
-          notificationPolicyId: plan.notificationPolicyId ?? null,
-          availableInitialEntries,
-          selectedNodes: matchingNodes.map(toBatchNodeSnapshot),
-          controlTargets: runtimeSettings.controlTargets,
-        });
 
         const cancelStmts =
           activeBatchIdsToCancel.length > 0
@@ -937,112 +1384,15 @@ export async function runMinuteTick(
     }
   } catch (err) {
     const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step2_due_plans: ${msg}`);
-    logger.error('Step 2 due plan scan failed', { error: msg });
+    summary.errors.push(`step3_due_plans: ${msg}`);
+    logger.error('Step 3 due plan scan failed', { error: msg });
   }
 
-  // -------------------------------------------------------------------------
-  // Step 3: Transactional Outbox dispatch (including stale >60s dispatching claims)
-  // -------------------------------------------------------------------------
-  try {
-    const staleBefore = nowMs - OUTBOX_CLAIM_LEASE_MS;
-    const pendingOutbox = await db
-      .select()
-      .from(outboxEvents)
-      .where(
-        sql`(${outboxEvents.status} = 'pending' OR (${outboxEvents.status} = 'dispatching' AND (${outboxEvents.dispatchedAt} IS NULL OR ${outboxEvents.dispatchedAt} <= ${staleBefore})))`,
-      )
-      .orderBy(asc(outboxEvents.createdAt))
-      .limit(OUTBOX_DISPATCH_LIMIT)
-      .all();
-
-    const dispatchRes = await dispatchOutboxRows(db, env, pendingOutbox, nowMs, logger);
-    summary.outboxDispatched += dispatchRes.dispatched;
-    summary.outboxFailed += dispatchRes.failed;
-    summary.errors.push(...dispatchRes.errors);
-  } catch (err) {
-    const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step3_outbox_dispatch: ${msg}`);
-    logger.error('Step 3 outbox dispatch failed', { error: msg });
-  }
+  // Immediately dispatch any newly created batch outbox rows (0 external fetch)
+  await dispatchPendingOutbox('step3b_outbox_dispatch');
 
   // -------------------------------------------------------------------------
-  // Step 4a: Queue-saver mode polling advancement (<= 30 effective subrequests)
-  // -------------------------------------------------------------------------
-  try {
-    const dueQueueSaverRows = await db
-      .select({
-        task: checkTasks,
-        batch: checkBatches,
-      })
-      .from(checkTasks)
-      .innerJoin(checkBatches, eq(checkBatches.id, checkTasks.batchId))
-      .where(
-        and(
-          eq(checkTasks.stage, 'polling'),
-          isNotNull(checkTasks.nextPollAt),
-          lte(checkTasks.nextPollAt, nowMs + POLL_DUE_TOLERANCE_MS),
-          sql`(${checkTasks.leaseExpiresAt} IS NULL OR ${checkTasks.leaseExpiresAt} <= ${nowMs})`,
-          inArray(checkBatches.status, ['queued', 'running']),
-          sql`json_valid(${checkBatches.snapshotJson}) = 1`,
-          sql`json_extract(${checkBatches.snapshotJson}, '$.pollingConfig.queueSaverMode') = 1`,
-        ),
-      )
-      .orderBy(asc(checkTasks.nextPollAt))
-      .limit(QUEUE_SAVER_SCAN_LIMIT)
-      .all();
-
-    if (dueQueueSaverRows.length > 0) {
-      const providerMap = await loadProvidersByIds(
-        db,
-        dueQueueSaverRows.map((r) => r.task.providerAccountId),
-      );
-
-      const snapshotCache = new Map<string, BatchSnapshot>();
-      const budgetedItems: PollBatchTaskItem[] = [];
-      let subrequestsBudgetUsed = 0;
-
-      for (const { task, batch } of dueQueueSaverRows) {
-        let snapshot = snapshotCache.get(batch.id);
-        if (!snapshot) {
-          snapshot = parseBatchSnapshot(batch.snapshotJson);
-          snapshotCache.set(batch.id, snapshot);
-        }
-        if (!snapshot.pollingConfig.queueSaverMode) {
-          continue;
-        }
-
-        const provider = providerMap.get(task.providerAccountId);
-        let probeSel = {};
-        try {
-          probeSel = JSON.parse(task.probeSelectionJson);
-        } catch {
-          probeSel = {};
-        }
-        const cost = estimateTaskSubrequests(provider?.providerType ?? 'globalping', probeSel);
-        if (
-          budgetedItems.length > 0 &&
-          subrequestsBudgetUsed + cost > MAX_EFFECTIVE_SUBREQUESTS_PER_CHUNK
-        ) {
-          break;
-        }
-        budgetedItems.push({ task, batch, snapshot });
-        subrequestsBudgetUsed += cost;
-      }
-
-      if (budgetedItems.length > 0) {
-        const pollRes = await pollTaskItems(env, budgetedItems, effectiveOpts);
-        summary.queueSaverPolled = pollRes.polledCount;
-      }
-    }
-  } catch (err) {
-    const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step4a_queue_saver_poll: ${msg}`);
-    logger.error('Step 4a queue-saver polling failed', { error: msg });
-  }
-
-  // -------------------------------------------------------------------------
-  // Step 4b: Batch deadline enforcement -> timeout unfinished tasks & force-finalize
+  // Step 3c: Batch deadline enforcement -> timeout unfinished tasks & force-finalize (0 fetch)
   // -------------------------------------------------------------------------
   try {
     const expiredBatches = await db
@@ -1098,12 +1448,57 @@ export async function runMinuteTick(
     }
   } catch (err) {
     const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step4b_deadline: ${msg}`);
-    logger.error('Step 4b deadline enforcement failed', { error: msg });
+    summary.errors.push(`step3c_deadline: ${msg}`);
+    logger.error('Step 3c deadline enforcement failed', { error: msg });
   }
 
   // -------------------------------------------------------------------------
-  // Step 5: Daily maintenance at UTC 03:00 (at-most-once per UTC day)
+  // Step 4: Idle background DoH refresh (ONLY when budget.used < 24, max 4 unique hosts)
+  // -------------------------------------------------------------------------
+  if (budget.used < CRON_IDLE_DOH_BUDGET_THRESHOLD && budget.remaining() >= 2) {
+    try {
+      const candidateNodes = await db
+        .select()
+        .from(nodes)
+        .where(
+          and(
+            eq(nodes.enabled, 1),
+            eq(nodes.sourceStatus, 'active'),
+            sql`(
+              (${nodes.detectedIpProtocol} = 'unknown' AND (${nodes.ipProtocolSource} = 'literal' OR ${nodes.dnsCheckedAt} IS NULL OR ${nodes.dnsTtlExpiresAt} IS NULL OR ${nodes.dnsTtlExpiresAt} <= ${nowMs}))
+              OR
+              (${nodes.ipProtocolSource} != 'literal' AND (${nodes.dnsCheckedAt} IS NULL OR ${nodes.dnsTtlExpiresAt} IS NULL OR ${nodes.dnsTtlExpiresAt} <= ${nowMs}))
+            )`,
+          ),
+        )
+        .orderBy(
+          sql`CASE WHEN ${nodes.detectedIpProtocol} = 'unknown' THEN 0 ELSE 1 END`,
+          asc(sql`COALESCE(${nodes.dnsCheckedAt}, 0)`),
+        )
+        .limit(50)
+        .all();
+
+      if (candidateNodes.length > 0) {
+        const idleDohRes = await refreshNodesDoh(db, candidateNodes, {
+          budget,
+          maxUniqueHosts: CRON_IDLE_DOH_MAX_HOSTS,
+          endpoints: runtimeSettings.dohEndpoints,
+          defaultTtlSec: runtimeSettings.dnsCacheDefaultTtlSec,
+          nowMs,
+          fetchImpl: opts?.dohFetch ?? opts?.fetchImpl,
+          logger,
+        });
+        summary.dohHostsRefreshed += idleDohRes.refreshedHostCount;
+      }
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      summary.errors.push(`step4_idle_doh_refresh: ${msg}`);
+      logger.error('Step 4 idle DoH refresh failed', { error: msg });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 5: Daily maintenance at UTC 03:00 (at-most-once per UTC day, 0 fetch)
   // -------------------------------------------------------------------------
   const utcDate = new Date(nowMs);
   if (!opts?.skipMaintenance && utcDate.getUTCHours() === 3 && utcDate.getUTCMinutes() === 0) {
@@ -1126,45 +1521,52 @@ export async function runMinuteTick(
   }
 
   // -------------------------------------------------------------------------
-  // Step 6: Bounded background Cron workflows (Subscription Auto-Sync,
-  // Quiet-Hours Morning Digest, System Alerts)
+  // Step 6: Bounded background Cron workflows (Subscription Auto-Sync only when
+  // budget.used < 26, Quiet-Hours Morning Digest & System Alerts only when budget.remaining() > 0)
   // -------------------------------------------------------------------------
   const workflowOpts = {
-    fetchImpl: opts?.fetchImpl,
+    fetchImpl: budgetedFetch,
     emailBinding: opts?.emailBinding,
     logger,
   };
 
-  try {
-    const syncRes = await runDueSubscriptionAutoSync(db, env, nowMs, workflowOpts);
-    summary.subscriptionsSynced += syncRes.synced;
-    summary.errors.push(...syncRes.errors);
-  } catch (err) {
-    const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step6a_subscription_auto_sync: ${msg}`);
-    logger.error('Step 6a subscription auto-sync failed', { error: msg });
+  if (budget.used < CRON_SUBSCRIPTION_SYNC_BUDGET_THRESHOLD && budget.remaining() > 0) {
+    try {
+      const syncRes = await runDueSubscriptionAutoSync(db, env, nowMs, workflowOpts);
+      summary.subscriptionsSynced += syncRes.synced;
+      summary.errors.push(...syncRes.errors);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      summary.errors.push(`step6a_subscription_auto_sync: ${msg}`);
+      logger.error('Step 6a subscription auto-sync failed', { error: msg });
+    }
   }
 
-  try {
-    const digestRes = await runQuietHoursMorningDigests(db, env, nowMs, workflowOpts);
-    summary.morningDigestsSent += digestRes.sent;
-    summary.errors.push(...digestRes.errors);
-  } catch (err) {
-    const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step6b_morning_digest: ${msg}`);
-    logger.error('Step 6b quiet-hours morning digest failed', { error: msg });
+  if (budget.remaining() > 0) {
+    try {
+      const digestRes = await runQuietHoursMorningDigests(db, env, nowMs, workflowOpts);
+      summary.morningDigestsSent += digestRes.sent;
+      summary.errors.push(...digestRes.errors);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      summary.errors.push(`step6b_morning_digest: ${msg}`);
+      logger.error('Step 6b quiet-hours morning digest failed', { error: msg });
+    }
   }
 
-  try {
-    const sysRes = await runSystemAlertChecks(db, env, nowMs, workflowOpts);
-    summary.systemAlertsSent += sysRes.sent;
-    summary.errors.push(...sysRes.errors);
-  } catch (err) {
-    const msg = sanitizeErrorMessage(err);
-    summary.errors.push(`step6c_system_alerts: ${msg}`);
-    logger.error('Step 6c system alerts check failed', { error: msg });
+  if (budget.remaining() > 0) {
+    try {
+      const sysRes = await runSystemAlertChecks(db, env, nowMs, workflowOpts);
+      summary.systemAlertsSent += sysRes.sent;
+      summary.errors.push(...sysRes.errors);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      summary.errors.push(`step6c_system_alerts: ${msg}`);
+      logger.error('Step 6c system alerts check failed', { error: msg });
+    }
   }
 
+  summary.subrequestsUsed = budget.used;
   return summary;
 }
 
@@ -1194,7 +1596,7 @@ export async function triggerManualBatch(
   let pollingConfig: PollingConfig;
   let thresholds: Thresholds;
   let notificationPolicyId: string | null = null;
-  let selectedNodes: BatchNodeSnapshot[];
+  let rawSelectedNodes: NodeRow[];
 
   if (req.type === 'manual_plan') {
     triggerType = 'manual_plan';
@@ -1215,8 +1617,7 @@ export async function triggerManualBatch(
     thresholds = parseThresholdsSafe(plan.thresholdsJson);
     notificationPolicyId = plan.notificationPolicyId ?? null;
 
-    const matchingNodes = await selectActiveNodes(db, plan.targetSelectorJson);
-    selectedNodes = matchingNodes.map(toBatchNodeSnapshot);
+    rawSelectedNodes = await selectActiveNodes(db, plan.targetSelectorJson);
   } else {
     triggerType = 'manual_node';
     mutateHysteresis = req.mutateHysteresis ?? false;
@@ -1345,7 +1746,7 @@ export async function triggerManualBatch(
       });
     }
 
-    selectedNodes = matchedNodes.map(toBatchNodeSnapshot);
+    rawSelectedNodes = matchedNodes;
   }
 
   const rawInitialEntries: StageProviderEntry[] =
@@ -1372,9 +1773,30 @@ export async function triggerManualBatch(
     allowedProviderIds.has(e.providerAccountId),
   );
 
-  if (initialEntries.length > 0 && availableInitialEntries.length === 0) {
+  const allPrimaryUnavailable =
+    initialEntries.length > 0 && availableInitialEntries.length === 0;
+  if (allPrimaryUnavailable && runtimeSettings.ipv6FallbackProviderIds.length === 0) {
     throw new Error('All configured primary providers are currently paused or unavailable');
   }
+
+  // Pre-batch DoH refresh for unknown/expired domain nodes (max 6 unique hosts = 12 fetch)
+  let effectiveRawNodes = rawSelectedNodes;
+  if (rawSelectedNodes.length > 0) {
+    const manualDohBudget = new SubrequestBudget(CRON_PRE_BATCH_DOH_MAX_HOSTS * 2);
+    const dohRes = await refreshNodesDoh(db, rawSelectedNodes, {
+      budget: manualDohBudget,
+      maxUniqueHosts: CRON_PRE_BATCH_DOH_MAX_HOSTS,
+      endpoints: runtimeSettings.dohEndpoints,
+      defaultTtlSec: runtimeSettings.dnsCacheDefaultTtlSec,
+      nowMs,
+      fetchImpl: opts?.dohFetch ?? opts?.fetchImpl,
+      logger,
+    });
+    if (dohRes.updatedNodesById.size > 0) {
+      effectiveRawNodes = rawSelectedNodes.map((n) => dohRes.updatedNodesById.get(n.id) ?? n);
+    }
+  }
+  const selectedNodes = effectiveRawNodes.map(toBatchNodeSnapshot);
 
   // Avoid UNIQUE(plan_id, scheduled_for_utc) collision when multiple manual runs fire at identical ms
   let scheduledForUtc = nowMs;
@@ -1408,10 +1830,17 @@ export async function triggerManualBatch(
     pollingConfig,
     thresholds,
     notificationPolicyId,
-    availableInitialEntries,
+    initialEntries,
+    allowedProviderIds,
     selectedNodes,
     controlTargets: runtimeSettings.controlTargets,
+    defaultDualStackPolicy: runtimeSettings.defaultDualStackPolicy,
+    ipv6FallbackProviderIds: runtimeSettings.ipv6FallbackProviderIds,
   });
+
+  if (allPrimaryUnavailable && artifacts.executableTaskCount === 0) {
+    throw new Error('All configured primary providers are currently paused or unavailable');
+  }
 
   const batchStmts = [
     db.insert(checkBatches).values(artifacts.batchInsert),

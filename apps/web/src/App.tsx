@@ -5,13 +5,13 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  Radio,
   Server,
   Settings as SettingsIcon,
   ShieldAlert,
   X,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { BrandLogo } from './components/BrandLogo';
 import { Button } from './components/ui/primitives';
 import { api, subscribeUnauthorized, type AuthMeData } from './lib/api';
 import { LoginPage } from './pages/Login';
@@ -102,7 +102,7 @@ export function App() {
     return (
       <div className="min-h-screen bg-[#F7F8FA] flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm text-slate-500">
-          <Radio className="h-4 w-4 text-[#1D4ED8] animate-pulse" />
+          <BrandLogo size={18} className="animate-pulse shrink-0" />
           正在验证管理台会话...
         </div>
       </div>
@@ -155,9 +155,7 @@ export function App() {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-56 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#E2E8F0] bg-white">
         <div className="flex items-center gap-2.5 px-4 h-14 border-b border-[#E2E8F0]">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#1D4ED8] text-white">
-            <Radio className="h-4 w-4" />
-          </div>
+          <BrandLogo size={28} className="shrink-0" />
           <div className="min-w-0">
             <div className="text-sm font-semibold tracking-tight text-[#0F172A]">NodeCheck</div>
             <div className="text-[10px] text-slate-400">可用性巡检台</div>
@@ -201,9 +199,7 @@ export function App() {
       {/* Mobile Header */}
       <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between h-13 px-4 border-b border-[#E2E8F0] bg-white">
         <div className="flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#1D4ED8] text-white">
-            <Radio className="h-4 w-4" />
-          </div>
+          <BrandLogo size={28} className="shrink-0" />
           <span className="text-sm font-semibold text-[#0F172A]">NodeCheck</span>
         </div>
         <Button

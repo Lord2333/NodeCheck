@@ -1,4 +1,5 @@
 import {
+  DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
   estimateSystemCost,
   ZERO_COST_RECOMMENDED_PRESET,
   type CfPlan,
@@ -6,6 +7,7 @@ import {
   type CostEstimateInput,
   type CostEstimateOutput,
   type CostProviderEntryInput,
+  type DualStackPolicy,
 } from '@nodecheck/shared';
 import { Calculator, Lightbulb, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
@@ -32,6 +34,9 @@ export interface CostCalculatorCardProps {
   initialPollIntervalSec?: number;
   initialChunkSize?: number;
   initialQueueSaverMode?: boolean;
+  initialDualStackNodeRatio?: number;
+  initialDualStackPolicy?: DualStackPolicy;
+  initialGfwBlockDiagnoseRatio?: number;
   onApplyPreset?: (preset: CostEstimateInput) => void;
 }
 
@@ -43,6 +48,9 @@ export function CostCalculatorCard({
   initialPollIntervalSec = 15,
   initialChunkSize = 8,
   initialQueueSaverMode = false,
+  initialDualStackNodeRatio = 0,
+  initialDualStackPolicy = 'dual_both',
+  initialGfwBlockDiagnoseRatio = DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
   onApplyPreset,
 }: CostCalculatorCardProps) {
   const [nodeCount, setNodeCount] = useState<number>(initialNodeCount);
@@ -56,6 +64,11 @@ export function CostCalculatorCard({
   const [maxPollAttempts, setMaxPollAttempts] = useState<number>(10);
   const [queueSaverMode, setQueueSaverMode] = useState<boolean>(initialQueueSaverMode);
   const [retentionDays, setRetentionDays] = useState<number>(initialRetentionDays);
+  const [dualStackNodeRatio, setDualStackNodeRatio] = useState<number>(initialDualStackNodeRatio);
+  const [dualStackPolicy, setDualStackPolicy] = useState<DualStackPolicy>(initialDualStackPolicy);
+  const [gfwBlockDiagnoseRatio, setGfwBlockDiagnoseRatio] = useState<number>(
+    initialGfwBlockDiagnoseRatio,
+  );
 
   // Provider parameters
   const [gpAuthenticated, setGpAuthenticated] = useState<boolean>(true);
@@ -114,6 +127,20 @@ export function CostCalculatorCard({
       avgUiReqDay: 200,
       warnPct: 60,
       dangerPct: 85,
+      dualStackNodeRatio: Math.min(
+        1,
+        Math.max(0, Number.isFinite(dualStackNodeRatio) ? dualStackNodeRatio : 0),
+      ),
+      dualStackPolicy,
+      gfwBlockDiagnoseRatio: Math.min(
+        1,
+        Math.max(
+          0,
+          Number.isFinite(gfwBlockDiagnoseRatio)
+            ? gfwBlockDiagnoseRatio
+            : DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
+        ),
+      ),
       plans: [
         {
           name: '实时测算计划',
@@ -136,6 +163,9 @@ export function CostCalculatorCard({
     dedupRatio,
     cfPlan,
     retentionDays,
+    dualStackNodeRatio,
+    dualStackPolicy,
+    gfwBlockDiagnoseRatio,
     runsPerDay,
     strategy,
     reviewTriggerRatio,
@@ -180,6 +210,8 @@ export function CostCalculatorCard({
       ...ZERO_COST_RECOMMENDED_PRESET,
       nodeCount,
       dedupRatio,
+      dualStackNodeRatio,
+      gfwBlockDiagnoseRatio,
     });
   };
 
@@ -424,6 +456,71 @@ export function CostCalculatorCard({
                   className="tabular-nums"
                 />
               </div>
+
+              <div>
+                <label
+                  htmlFor="calc-dual-stack-ratio"
+                  className="block text-xs text-slate-600 mb-1"
+                >
+                  双栈节点占比（0–1）
+                </label>
+                <Input
+                  id="calc-dual-stack-ratio"
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  value={dualStackNodeRatio}
+                  onChange={(e) => {
+                    setPresetAppliedNotice(false);
+                    setDualStackNodeRatio(parseNum(e.target.value, 0));
+                  }}
+                  className="tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="calc-dual-stack-policy"
+                  className="block text-xs text-slate-600 mb-1"
+                >
+                  双栈巡检策略
+                </label>
+                <Select
+                  id="calc-dual-stack-policy"
+                  value={dualStackPolicy}
+                  onChange={(e) => {
+                    setPresetAppliedNotice(false);
+                    setDualStackPolicy(e.target.value as DualStackPolicy);
+                  }}
+                >
+                  <option value="dual_both">双栈并行（2× 任务）</option>
+                  <option value="prefer_ipv4">优先 IPv4（1× 任务）</option>
+                  <option value="prefer_ipv6">优先 IPv6（1× 任务）</option>
+                </Select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="calc-gfw-diag-ratio"
+                  className="block text-xs text-slate-600 mb-1"
+                >
+                  被墙二级诊断比例（0–1）
+                </label>
+                <Input
+                  id="calc-gfw-diag-ratio"
+                  type="number"
+                  step={0.01}
+                  min={0}
+                  max={1}
+                  value={gfwBlockDiagnoseRatio}
+                  onChange={(e) => {
+                    setPresetAppliedNotice(false);
+                    setGfwBlockDiagnoseRatio(parseNum(e.target.value, 0.05));
+                  }}
+                  className="tabular-nums"
+                />
+              </div>
             </div>
 
             <div className="rounded-md border border-[#E2E8F0] bg-slate-50/70 p-3 space-y-2.5">
@@ -650,6 +747,16 @@ export function CostCalculatorCard({
                     计费 {formatNumber(Math.round(estimate.providers.btProbe.billableCredits))} 次
                   </div>
                 </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-slate-100">
+                <span>{estimate.doh.note}</span>
+                {estimate.diagnostics.gfwDiagnoseDailyIcmpProbes > 0 ? (
+                  <span className="tabular-nums">
+                    被墙二级诊断增量：约{' '}
+                    {formatNumber(Math.round(estimate.diagnostics.gfwDiagnoseDailyIcmpProbes))} 次/天
+                    ICMP
+                  </span>
+                ) : null}
               </div>
             </div>
 

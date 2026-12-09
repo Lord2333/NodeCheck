@@ -1,17 +1,24 @@
-import { parseSubscriptionWorker, type ParsedEndpoint } from '@nodecheck/shared';
+import {
+  inferIpProtocolHint,
+  isValidIpv4,
+  isValidIpv6,
+  normalizeHost,
+  parseSubscriptionWorker,
+  type ParsedEndpoint,
+} from '@nodecheck/shared';
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/client';
 import { nodes, subscriptionNodes, subscriptions } from '../db/schema';
 import { decryptSecret, sha256Hex } from '../security/crypto';
 import { createLogger, redactSensitive } from '../security/redact';
-import { safeFetchWithRedirects } from '../security/ssrf';
+import { isPrivateOrReservedIp, safeFetchWithRedirects } from '../security/ssrf';
 
 export const DEFAULT_SUBSCRIPTION_MAX_BYTES = 512 * 1024;
 export const DEFAULT_SUBSCRIPTION_TIMEOUT_MS = 8_000;
 export const DEFAULT_SUBSCRIPTION_MAX_REDIRECTS = 3;
 
 const D1_IN_CHUNK_SIZE = 50;
-const D1_NODE_INSERT_CHUNK_SIZE = 5; // 5 rows * 18 cols = 90 bound params (< 100 D1 limit)
+const D1_NODE_INSERT_CHUNK_SIZE = 3; // 3 rows * 27 cols = 81 bound params (< 100 D1 limit)
 const D1_LINK_UPSERT_CHUNK_SIZE = 15; // 15 rows * 5 cols + 2 set params = 77 (< 100 D1 limit)
 const D1_BATCH_STMT_CHUNK_SIZE = 50;
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -43,11 +50,20 @@ export interface SubscriptionSyncResult {
   markedRemovedFromSourceCount: number;
   restoredCount: number;
   strippedSecretCount: number;
+  addedDomainTargets: Array<{ id: string; host: string }>;
   warnings: string[];
   error: string | null;
 }
 
-type OverrideField = 'name' | 'tags' | 'groupName' | 'sni' | 'enabled' | 'protocolHint';
+type OverrideField =
+  | 'name'
+  | 'tags'
+  | 'groupName'
+  | 'sni'
+  | 'enabled'
+  | 'protocolHint'
+  | 'ipVersionOverride'
+  | 'auxDiagnosticPorts';
 
 const OVERRIDE_FIELD_ALIASES: Record<string, OverrideField> = {
   name: 'name',
@@ -60,6 +76,11 @@ const OVERRIDE_FIELD_ALIASES: Record<string, OverrideField> = {
   enabled: 'enabled',
   protocolhint: 'protocolHint',
   protocol_hint: 'protocolHint',
+  ipversionoverride: 'ipVersionOverride',
+  ip_version_override: 'ipVersionOverride',
+  auxdiagnosticports: 'auxDiagnosticPorts',
+  aux_diagnostic_ports: 'auxDiagnosticPorts',
+  aux_diagnostic_ports_json: 'auxDiagnosticPorts',
 };
 
 function chunkArray<T>(items: readonly T[], size: number): T[][] {
@@ -210,6 +231,7 @@ export async function syncSubscription(
       markedRemovedFromSourceCount: 0,
       restoredCount: 0,
       strippedSecretCount: 0,
+      addedDomainTargets: [],
       warnings,
       error: safeError,
     };
@@ -277,6 +299,7 @@ export async function syncSubscription(
       markedRemovedFromSourceCount: 0,
       restoredCount: 0,
       strippedSecretCount: 0,
+      addedDomainTargets: [],
       warnings: [],
       error: null,
     };
@@ -317,6 +340,7 @@ export async function syncSubscription(
   let addedCount = 0;
   let updatedCount = 0;
   let restoredCount = 0;
+  const addedDomainTargets: Array<{ id: string; host: string }> = [];
 
   // Partition into brand-new vs existing endpoints
   const missingEndpoints: ParsedEndpoint[] = [];
@@ -335,26 +359,46 @@ export async function syncSubscription(
       db
         .insert(nodes)
         .values(
-          epChunk.map((ep) => ({
-            id: crypto.randomUUID(),
-            name: ep.name,
-            host: ep.host,
-            port: ep.port,
-            sni: ep.sni,
-            endpointKey: ep.endpointKey,
-            identityKey: ep.identityKey,
-            transportFamily: ep.transportFamily,
-            protocolHint: ep.protocolHint,
-            probeCapability: ep.probeCapability,
-            tagsJson: JSON.stringify(ep.tags ?? []),
-            groupName: ep.groupName ?? null,
-            sourceType: 'subscription',
-            sourceStatus: 'active',
-            manualOverrideJson: null,
-            enabled: 1,
-            createdAt: nowMs,
-            updatedAt: nowMs,
-          })),
+          epChunk.map((ep) => {
+            const hint = inferIpProtocolHint({
+              host: ep.host,
+              name: ep.name,
+              tags: ep.tags,
+            });
+            const isLiteral = hint.ipProtocolSource === 'literal';
+            const isPublicLiteral = isLiteral && !isPrivateOrReservedIp(ep.host);
+            return {
+              id: crypto.randomUUID(),
+              name: ep.name,
+              host: ep.host,
+              port: ep.port,
+              sni: ep.sni,
+              endpointKey: ep.endpointKey,
+              identityKey: ep.identityKey,
+              transportFamily: ep.transportFamily,
+              protocolHint: ep.protocolHint,
+              probeCapability: ep.probeCapability,
+              tagsJson: JSON.stringify(ep.tags ?? []),
+              groupName: ep.groupName ?? null,
+              sourceType: 'subscription',
+              sourceStatus: 'active',
+              manualOverrideJson: null,
+              enabled: 1,
+              detectedIpProtocol: isLiteral ? hint.detectedIpProtocol : 'unknown',
+              ipProtocolSource: isLiteral ? 'literal' : 'unknown',
+              dnsResolvedIpv4Json:
+                isPublicLiteral && hint.detectedIpProtocol === 'ipv4'
+                  ? JSON.stringify([ep.host])
+                  : '[]',
+              dnsResolvedIpv6Json:
+                isPublicLiteral && hint.detectedIpProtocol === 'ipv6'
+                  ? JSON.stringify([ep.host])
+                  : '[]',
+              dnsCheckedAt: isLiteral ? nowMs : null,
+              createdAt: nowMs,
+              updatedAt: nowMs,
+            };
+          }),
         )
         .onConflictDoNothing({ target: nodes.identityKey })
         .returning(),
@@ -368,6 +412,10 @@ export async function syncSubscription(
           for (const row of insertedRows) {
             existingByIdentity.set(row.identityKey, row);
             addedCount += 1;
+            const normHost = normalizeHost(row.host);
+            if (normHost && !isValidIpv4(normHost) && !isValidIpv6(normHost)) {
+              addedDomainTargets.push({ id: row.id, host: row.host });
+            }
           }
         }
       }
@@ -586,6 +634,7 @@ export async function syncSubscription(
     markedRemovedFromSourceCount,
     restoredCount,
     strippedSecretCount: parsed.strippedSecretCount,
+    addedDomainTargets,
     warnings: parsed.warnings,
     error: null,
   };

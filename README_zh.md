@@ -1,6 +1,10 @@
-# NodeCheck
-
 <div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./img/logo-wordmark-white.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./img/logo-wordmark.png" />
+  <img src="./img/logo-wordmark.png" alt="NodeCheck" width="360" />
+</picture>
 
 **零成本优先的 Cloudflare Workers 多地区节点端点监测与诊断平台**
 
@@ -41,15 +45,15 @@
 
 <!-- 更新日志约定：仅「最新更新」保留详细要点；每次发布新版本时，将上一次的「最新更新」压缩为一句话移入下方「历史更新」。 -->
 
-### 最新更新 — `v1.0.0`（2026-12-08）
+### 最新更新 — `v1.0.1`（2026-12-09）
 
-- **全栈单 Worker 正式上线**：完成 `apps/worker`、`apps/web`（Static Assets）、`@nodecheck/shared` 与 Go 自建探针 `packages/probe-agent` 全部 4 个里程碑落地，配套 23 张 D1 数据表与分片 Queues（`CHECK_QUEUE` + `CHECK_DLQ`）。
-- **多源探针与确定性判定**：接通 Globalping、自建 Go 探针集群、宝塔拨测与 TCPTest 适配器；实现 `v1.0` 6 态判定引擎、分区对照隔离、IPv4/IPv6 双栈拆分与独立滞回防抖。
-- **6 页面控制台与零成本测算**：交付总览、节点与本地去凭据导入抽屉、节点证据链诊断抽屉、可视化 IANA Cron 编辑器、历史与不可变批次 DLQ 安全重放，以及双维度成本与配额计算器。
-- **运维可靠性与安全增强**：内置 9 大通知渠道与三维策略、可选 R2 过期观测归档、Cloudflare Access RS256 JWKS 验签、应对 5-Cron 满额的 `CRON_SECRET` 外部触发接口，45 项自动化测试（43 项 Vitest + 2 组 Go）全部通过。
+- **拨测源调试跑通**：完成 Globalping 与宝塔拨测（BtProbe）真实接口调试，现已可正常运行。
+- **项目 Logo 设计**：经过半个小时的不断鞭策，正式完成项目 Logo 设计并添加到 README 顶部。
+- **显示问题修复**：修复了若干零零碎碎的页面显示 Bug。
 
 ### 历史更新
 
+- **`v1.0.0`（2026-12-08）**：完成 NodeCheck 全栈单 Worker 正式发布，涵盖 23 表 D1、分片 Queues、4 大探针适配器与 Go 自建探针、6 态判定引擎、9 渠道三维通知、双维度成本计算器及 Cloudflare Access JWT。
 - **`v0.2.0`（2026-12-07）**：完成 Workers Free 优先的方案 B 架构设计与 Builder Check 审校修订（`V0.2.md`），并拆解为 4 阶段 / 14 项 TDD 实施计划。
 - **`v0.1.0`（2026-12-06）**：确立 NodeCheck 无凭据端点监测定位、三类检测对象拆分、6 态判定体系与多渠道通知框架初稿（`V0.1.md`）。
 

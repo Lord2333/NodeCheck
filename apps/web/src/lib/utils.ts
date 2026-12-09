@@ -1,9 +1,13 @@
-import type {
-  CheckType,
-  NodeStatus,
-  ProbeGroup,
-  ProviderType,
-  TrafficLightStatus,
+import {
+  normalizeNodeStatus,
+  type CheckType,
+  type GfwBlockScope,
+  type IpProtocol,
+  type IpProtocolSource,
+  type NodeStatus,
+  type ProbeGroup,
+  type ProviderType,
+  type TrafficLightStatus,
 } from '@nodecheck/shared';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -26,7 +30,7 @@ export interface NodeStatusMeta {
 export const NODE_STATUS_ORDER: readonly NodeStatus[] = [
   'healthy',
   'partial_degraded',
-  'suspected_cross_border_restricted',
+  'gfw_blocked',
   'endpoint_unreachable',
   'check_error_indeterminate',
   'unsupported_protocol',
@@ -37,7 +41,7 @@ export const NODE_STATUS_META: Record<NodeStatus, NodeStatusMeta> = {
     status: 'healthy',
     label: '正常',
     shortLabel: '正常',
-    description: '境内外 TCP 探测均稳定达标',
+    description: '中国大陆 TCP 探测稳定达标',
     badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     dotClass: 'bg-emerald-500',
     barClass: 'bg-emerald-500',
@@ -47,17 +51,17 @@ export const NODE_STATUS_META: Record<NodeStatus, NodeStatusMeta> = {
     status: 'partial_degraded',
     label: '部分线路异常',
     shortLabel: '部分异常',
-    description: '单个运营商或局部地区出现丢包/不可达',
+    description: '单个运营商、双栈单侧或局部地区出现不可达',
     badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
     dotClass: 'bg-amber-500',
     barClass: 'bg-amber-500',
     borderAccentClass: 'border-l-amber-500',
   },
-  suspected_cross_border_restricted: {
-    status: 'suspected_cross_border_restricted',
-    label: '疑似跨境访问受限',
-    shortLabel: '疑似跨境受限',
-    description: '国内多运营商 TCP 失败，但海外对照可达',
+  gfw_blocked: {
+    status: 'gfw_blocked',
+    label: '被墙',
+    shortLabel: '被墙',
+    description: '中国大陆多运营商 TCP 失败，但海外对照可达',
     badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
     dotClass: 'bg-orange-500',
     barClass: 'bg-orange-500',
@@ -95,9 +99,98 @@ export const NODE_STATUS_META: Record<NodeStatus, NodeStatusMeta> = {
   },
 };
 
+export interface GfwBlockScopeMeta {
+  scope: GfwBlockScope;
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  dotClass: string;
+  defaultAdvice: string;
+}
+
+export const GFW_BLOCK_SCOPE_META: Record<GfwBlockScope, GfwBlockScopeMeta> = {
+  none: {
+    scope: 'none',
+    label: '无',
+    shortLabel: '无',
+    badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+    dotClass: 'bg-slate-400',
+    defaultAdvice: '',
+  },
+  port_blocked: {
+    scope: 'port_blocked',
+    label: '被墙 · 端口',
+    shortLabel: '被墙·端口',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+    dotClass: 'bg-rose-500',
+    defaultAdvice: '建议切换服务端口',
+  },
+  ip_blocked: {
+    scope: 'ip_blocked',
+    label: '被墙 · IP',
+    shortLabel: '被墙·IP',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+    dotClass: 'bg-rose-600',
+    defaultAdvice: '建议更换服务器 IP',
+  },
+  indeterminate_icmp_disabled: {
+    scope: 'indeterminate_icmp_disabled',
+    label: '被墙 · 禁Ping待定',
+    shortLabel: '被墙·禁Ping',
+    badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
+    dotClass: 'bg-orange-500',
+    defaultAdvice: '先尝试切换端口，仍不通再换 IP',
+  },
+};
+
+export interface IpProtocolMeta {
+  protocol: IpProtocol;
+  label: string;
+  shortLabel: string;
+  tone: 'neutral' | 'cobalt' | 'violet' | 'amber';
+}
+
+export const IP_PROTOCOL_META: Record<IpProtocol, IpProtocolMeta> = {
+  ipv4: {
+    protocol: 'ipv4',
+    label: 'IPv4',
+    shortLabel: 'IPv4',
+    tone: 'neutral',
+  },
+  ipv6: {
+    protocol: 'ipv6',
+    label: 'IPv6',
+    shortLabel: 'IPv6',
+    tone: 'cobalt',
+  },
+  dual_stack: {
+    protocol: 'dual_stack',
+    label: '双栈',
+    shortLabel: '双栈',
+    tone: 'violet',
+  },
+  unknown: {
+    protocol: 'unknown',
+    label: '识别中',
+    shortLabel: '识别中',
+    tone: 'amber',
+  },
+};
+
+export const IP_PROTOCOL_SOURCE_LABELS: Record<IpProtocolSource, string> = {
+  literal: '字面 IP 地址',
+  dns_a_only: 'DoH 仅 A 记录',
+  dns_aaaa_only: 'DoH 仅 AAAA 记录',
+  dns_dual_stack: 'DoH 双栈（A + AAAA）',
+  heuristic_v6: '命名/域名启发式（IPv6 兜底）',
+  heuristic_v4: '命名/域名启发式（IPv4 兜底）',
+  manual_override: '手动覆盖',
+  unknown: '待识别',
+};
+
 export function getNodeStatusMeta(status: string | null | undefined): NodeStatusMeta {
-  if (status && status in NODE_STATUS_META) {
-    return NODE_STATUS_META[status as NodeStatus];
+  if (status) {
+    return NODE_STATUS_META[normalizeNodeStatus(status)];
   }
   return NODE_STATUS_META.check_error_indeterminate;
 }

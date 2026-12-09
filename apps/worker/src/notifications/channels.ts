@@ -219,8 +219,10 @@ export function renderRestrictedTemplate(
 ): string {
   const jsonEscape = opts?.jsonEscape === true;
   return template.replace(TEMPLATE_PLACEHOLDER_RE, (_match, rawKey: string) => {
+    const segments = rawKey.split('.');
     if (
       FORBIDDEN_TEMPLATE_KEYS.has(rawKey) ||
+      segments.some((seg) => FORBIDDEN_TEMPLATE_KEYS.has(seg)) ||
       !Object.prototype.hasOwnProperty.call(vars, rawKey)
     ) {
       return '';
@@ -1075,6 +1077,32 @@ const sendGenericWebhook: ChannelSender = async (channel, message, opts) => {
     alertType: message.alertType ?? 'node_result',
     severity: message.severity ?? 'info',
   };
+
+  // Ensure V0.2.1 {{node.*}} placeholders resolve whether caller passed flat or prefixed keys
+  const nodeAliasPairs: ReadonlyArray<[string, string]> = [
+    ['node.id', 'nodeId'],
+    ['node.name', 'nodeName'],
+    ['node.host', 'host'],
+    ['node.port', 'port'],
+    ['node.status', 'status'],
+    ['node.statusLabel', 'statusLabel'],
+    ['node.gfwBlockScope', 'gfwBlockScope'],
+    ['node.gfwBlockScopeLabel', 'gfwBlockScopeLabel'],
+    ['node.remediationHint', 'remediationHint'],
+    ['node.ipProtocol', 'ipProtocol'],
+    ['node.ipProtocolLabel', 'ipProtocolLabel'],
+    ['node.cnLatencySummary', 'cnLatencySummary'],
+    ['node.explanation', 'explanation'],
+  ];
+  for (const [prefixed, flat] of nodeAliasPairs) {
+    const hasPrefixed = Object.prototype.hasOwnProperty.call(templateVars, prefixed);
+    const hasFlat = Object.prototype.hasOwnProperty.call(templateVars, flat);
+    if (!hasPrefixed && hasFlat) {
+      templateVars[prefixed] = templateVars[flat];
+    } else if (hasPrefixed && !hasFlat) {
+      templateVars[flat] = templateVars[prefixed];
+    }
+  }
 
   const headers = new Headers();
   let configuredContentType = 'application/json';

@@ -11,6 +11,7 @@ import {
   parseQueuePayload,
   sanitizeErrorMessage,
   type EngineExecutionOptions,
+  type QueueDnsRefreshPayload,
   type QueueFinalizeBatchPayload,
   type QueueNotifyPayload,
   type QueuePayload,
@@ -20,6 +21,7 @@ import {
 
 export type {
   EngineExecutionOptions,
+  QueueDnsRefreshPayload,
   QueueFinalizeBatchPayload,
   QueueNotifyPayload,
   QueuePayload,
@@ -72,7 +74,7 @@ export async function handleCheckQueueBatch(
         logger.info('Deferring CHECK_QUEUE message to stay within Workers subrequest budget', {
           messageId: message.id,
           payloadType: payload.type,
-          batchId: payload.batchId,
+          batchId: 'batchId' in payload ? payload.batchId : null,
           usedSubrequests,
           estimatedSubrequests,
           budget: MAX_EFFECTIVE_SUBREQUESTS_PER_CHUNK,
@@ -209,7 +211,7 @@ export async function replayDlqMessage(
     return { action: 'rejected_immutable' };
   }
 
-  if (dlqRow.messageType === 'queue_finalize_batch') {
+  if (payload.type === 'queue_finalize_batch') {
     const targetBatchId = dlqRow.batchId ?? payload.batchId;
     const batchRow = await db
       .select()
@@ -232,11 +234,13 @@ export async function replayDlqMessage(
       return { action: 'rejected_immutable' };
     }
 
-    // If a previous finalize crashed mid-finalization, unlock `finalizing` -> `control`
+    // If a previous finalize crashed mid-finalization, unlock `finalizing` -> `block_diagnose_aux`
+    // (Spec §3 terminal pre-finalize stage) so replaying queue_finalize_batch proceeds directly
+    // into finalization without re-triggering review, control, or block_diagnose_*.
     if (batchRow.currentStage === 'finalizing') {
       await db
         .update(checkBatches)
-        .set({ currentStage: 'control' })
+        .set({ currentStage: 'block_diagnose_aux' })
         .where(
           and(
             eq(checkBatches.id, batchRow.id),
@@ -258,7 +262,7 @@ export async function replayDlqMessage(
     return { action: 'replayed' };
   }
 
-  if (dlqRow.messageType === 'queue_notify') {
+  if (dlqRow.messageType === 'queue_notify' || dlqRow.messageType === 'queue_dns_refresh') {
     const claimedDlq = await db
       .update(dlqMessages)
       .set({ status: 'replayed', handledAt: nowMs })

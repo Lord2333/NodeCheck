@@ -85,6 +85,15 @@ export const nodes = sqliteTable(
     enabled: integer('enabled').notNull().default(1),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
+    ipVersionOverride: text('ip_version_override').notNull().default('auto'),
+    detectedIpProtocol: text('detected_ip_protocol').notNull().default('unknown'),
+    ipProtocolSource: text('ip_protocol_source').notNull().default('unknown'),
+    dnsResolvedIpv4Json: text('dns_resolved_ipv4_json').notNull().default('[]'),
+    dnsResolvedIpv6Json: text('dns_resolved_ipv6_json').notNull().default('[]'),
+    dnsCheckedAt: integer('dns_checked_at'),
+    dnsTtlExpiresAt: integer('dns_ttl_expires_at'),
+    dnsConflictWarning: text('dns_conflict_warning'),
+    auxDiagnosticPortsJson: text('aux_diagnostic_ports_json').notNull().default('[]'),
   },
   (t) => [index('idx_nodes_endpoint').on(t.endpointKey)],
 );
@@ -253,6 +262,8 @@ export const checkTasks = sqliteTable(
     errorCode: text('error_code'),
     errorMessage: text('error_message'),
     updatedAt: integer('updated_at').notNull(),
+    targetIpVersion: integer('target_ip_version').notNull().default(4),
+    resolvedTargetIp: text('resolved_target_ip'),
   },
   (t) => [
     index('idx_tasks_batch_stage').on(t.batchId, t.phase, t.stage),
@@ -314,6 +325,8 @@ export const nodePlanStates = sqliteTable(
     ruleVersion: text('rule_version'),
     explanationText: text('explanation_text'),
     evidenceSummaryJson: text('evidence_summary_json'),
+    gfwBlockScope: text('gfw_block_scope').notNull().default('none'),
+    remediationHint: text('remediation_hint'),
   },
   (t) => [primaryKey({ columns: [t.nodeId, t.planId] })],
 );
@@ -332,6 +345,8 @@ export const nodeCurrentStates = sqliteTable('node_current_states', {
   ruleVersion: text('rule_version'),
   explanationText: text('explanation_text'),
   evidenceSummaryJson: text('evidence_summary_json'),
+  gfwBlockScope: text('gfw_block_scope').notNull().default('none'),
+  remediationHint: text('remediation_hint'),
 });
 
 // 12. 每轮节点汇总与日统计
@@ -350,6 +365,8 @@ export const nodeBatchSummaries = sqliteTable(
     explanationText: text('explanation_text'),
     evidenceSummaryJson: text('evidence_summary_json'),
     createdAt: integer('created_at').notNull(),
+    gfwBlockScope: text('gfw_block_scope').notNull().default('none'),
+    remediationHint: text('remediation_hint'),
   },
   (t) => [index('idx_nbs_node_time').on(t.nodeId, t.createdAt)],
 );

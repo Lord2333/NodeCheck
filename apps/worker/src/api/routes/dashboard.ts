@@ -1,4 +1,14 @@
-import { NodeStatusValues, type NodeStatus } from '@nodecheck/shared';
+import {
+  IpProtocolSchema,
+  normalizeNodeStatus,
+  type DashboardNodeLatencyItem,
+  type GfwBlockScope,
+  type IpProtocol,
+  type IspCellState,
+  type IspLatencyCell,
+  type NodeStatus,
+  type ProbeGroup,
+} from '@nodecheck/shared';
 import { asc, desc, eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
@@ -9,8 +19,13 @@ import {
   providerAccounts,
 } from '../../db/schema';
 import {
+  GFW_BLOCK_SCOPE_SEVERITY,
   NODE_STATUS_SEVERITY,
   isAbnormalNodeStatus,
+  normalizeEvidenceSummary,
+  normalizeGfwBlockScope,
+  type GroupEvidence,
+  type VerdictEvidenceSummary,
 } from '../../engine/rollup';
 import {
   type ApiAppEnv,
@@ -19,6 +34,91 @@ import {
   parseJsonSafe,
 } from '../helpers';
 
+function normalizeIpProtocol(raw: unknown): IpProtocol {
+  const parsed = IpProtocolSchema.safeParse(raw);
+  return parsed.success ? parsed.data : 'unknown';
+}
+
+function canCarryGfwScope(status: NodeStatus | 'unchecked'): boolean {
+  return status !== 'unchecked' && isAbnormalNodeStatus(status);
+}
+
+function buildIspCell(
+  evidence: VerdictEvidenceSummary | null,
+  probeGroup: ProbeGroup,
+): IspLatencyCell {
+  const group: GroupEvidence | undefined = evidence?.groups[probeGroup];
+  if (!group || group.total === 0) {
+    const wasDiscarded =
+      evidence?.discardedControlGroups.some((d) => d.probeGroup === probeGroup) ?? false;
+    return {
+      state: wasDiscarded ? 'probe_error' : 'untested',
+      avgRttMs: null,
+      minRttMs: null,
+      successRatePct: null,
+      sampleCount: 0,
+    };
+  }
+
+  const rawV4 = group.byIpVersion?.v4;
+  const rawV6 = group.byIpVersion?.v6;
+  const byIpVersion: IspLatencyCell['byIpVersion'] =
+    rawV4 || rawV6
+      ? {
+          ...(rawV4
+            ? {
+                v4: {
+                  state: rawV4.state === 'group_ok' ? 'ok' : 'fail',
+                  avgRttMs: rawV4.avgRttMs,
+                },
+              }
+            : {}),
+          ...(rawV6
+            ? {
+                v6: {
+                  state: rawV6.state === 'group_ok' ? 'ok' : 'fail',
+                  avgRttMs: rawV6.avgRttMs,
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
+  let state: IspCellState;
+  const hasDualSplit =
+    rawV4 !== undefined &&
+    rawV6 !== undefined &&
+    ((rawV4.state === 'group_ok' && rawV6.state === 'group_failed') ||
+      (rawV4.state === 'group_failed' && rawV6.state === 'group_ok'));
+
+  if (hasDualSplit) {
+    state = 'degraded';
+  } else if (group.state === 'group_ok') {
+    state = 'ok';
+  } else {
+    state = 'fail';
+  }
+
+  return {
+    state,
+    avgRttMs: group.avgRttMs,
+    minRttMs: group.minRttMs,
+    successRatePct: group.successRatePct,
+    sampleCount: group.total,
+    ...(byIpVersion ? { byIpVersion } : {}),
+  };
+}
+
+const MATRIX_STATUS_SORT_RANK: Readonly<Record<NodeStatus | 'unchecked', number>> = {
+  endpoint_unreachable: 6,
+  gfw_blocked: 5,
+  partial_degraded: 4,
+  check_error_indeterminate: 3,
+  unsupported_protocol: 2,
+  unchecked: 1,
+  healthy: 0,
+};
+
 export function createDashboardRoutes(): Hono<ApiAppEnv> {
   const app = new Hono<ApiAppEnv>();
 
@@ -26,7 +126,7 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
     const db = c.get('db');
     const nowMs = Date.now();
 
-    const [allNodes, currentStates, allProviders, latestBatchRows, pendingDlqRow, quotaRes] =
+    const [allNodes, currentStates, allProviders, latestBatchRows, pendingDlqRow] =
       await Promise.all([
         db.select().from(nodes).all(),
         db.select().from(nodeCurrentStates).all(),
@@ -37,15 +137,17 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
           .from(dlqMessages)
           .where(eq(dlqMessages.status, 'pending'))
           .get(),
-        computeLiveQuotaEstimate(db),
       ]);
+
+    // Reuse already-fetched nodes & providers -> zero extra SQL queries for matrix or quota!
+    const quotaRes = await computeLiveQuotaEstimate(db, { allNodes, allProviders });
 
     const stateByNodeId = new Map(currentStates.map((s) => [s.nodeId, s]));
 
     const byStatus: Record<NodeStatus, number> = {
       healthy: 0,
       partial_degraded: 0,
-      suspected_cross_border_restricted: 0,
+      gfw_blocked: 0,
       endpoint_unreachable: 0,
       check_error_indeterminate: 0,
       unsupported_protocol: 0,
@@ -61,6 +163,8 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
       port: number;
       groupName: string | null;
       status: NodeStatus;
+      gfwBlockScope: GfwBlockScope;
+      remediationHint: string | null;
       explanationText: string | null;
       lastCheckedAt: number | null;
       lastStatusChangedAt: number | null;
@@ -69,22 +173,53 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
     }
 
     const abnormalNodes: AbnormalNodeItem[] = [];
+    const nodeLatencyMatrix: DashboardNodeLatencyItem[] = [];
 
     for (const node of allNodes) {
-      if (node.enabled === 1 && node.sourceStatus === 'active') {
+      const isEnabledActive = node.enabled === 1 && node.sourceStatus === 'active';
+      if (isEnabledActive) {
         enabledNodes += 1;
       }
+
       const state = stateByNodeId.get(node.id);
+      const rawTags = parseJsonSafe<unknown>(node.tagsJson, []);
+      const tags = Array.isArray(rawTags)
+        ? rawTags.filter((t): t is string => typeof t === 'string')
+        : [];
+
       if (!state) {
-        if (node.enabled === 1 && node.sourceStatus === 'active') {
+        if (isEnabledActive) {
           uncheckedNodes += 1;
+          nodeLatencyMatrix.push({
+            nodeId: node.id,
+            name: node.name,
+            host: node.host,
+            port: node.port,
+            groupName: node.groupName,
+            tags,
+            ipProtocol: normalizeIpProtocol(node.detectedIpProtocol),
+            status: 'unchecked',
+            gfwBlockScope: 'none',
+            remediationHint: null,
+            explanationText: null,
+            cnCt: buildIspCell(null, 'cn_ct'),
+            cnCu: buildIspCell(null, 'cn_cu'),
+            cnCm: buildIspCell(null, 'cn_cm'),
+            overseas: buildIspCell(null, 'overseas'),
+            lastCheckedAt: null,
+          });
         }
         continue;
       }
-      const status = (NodeStatusValues as readonly string[]).includes(state.status)
-        ? (state.status as NodeStatus)
-        : 'check_error_indeterminate';
+
+      const status = normalizeNodeStatus(state.status);
       byStatus[status] += 1;
+
+      const allowScope = canCarryGfwScope(status);
+      const gfwBlockScope: GfwBlockScope = allowScope
+        ? normalizeGfwBlockScope(state.gfwBlockScope)
+        : 'none';
+      const remediationHint = allowScope ? (state.remediationHint ?? null) : null;
 
       if (isAbnormalNodeStatus(status)) {
         abnormalNodes.push({
@@ -94,6 +229,8 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
           port: node.port,
           groupName: node.groupName,
           status,
+          gfwBlockScope,
+          remediationHint,
           explanationText: state.explanationText ?? null,
           lastCheckedAt: state.lastCheckedAt ?? null,
           lastStatusChangedAt: state.lastStatusChangedAt ?? null,
@@ -101,12 +238,46 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
           lastBatchId: state.lastBatchId ?? null,
         });
       }
+
+      if (isEnabledActive) {
+        const evidence = normalizeEvidenceSummary(parseJsonSafe(state.evidenceSummaryJson, null));
+        nodeLatencyMatrix.push({
+          nodeId: node.id,
+          name: node.name,
+          host: node.host,
+          port: node.port,
+          groupName: node.groupName,
+          tags,
+          ipProtocol: normalizeIpProtocol(node.detectedIpProtocol),
+          status,
+          gfwBlockScope,
+          remediationHint,
+          explanationText: state.explanationText ?? null,
+          cnCt: buildIspCell(evidence, 'cn_ct'),
+          cnCu: buildIspCell(evidence, 'cn_cu'),
+          cnCm: buildIspCell(evidence, 'cn_cm'),
+          overseas: buildIspCell(evidence, 'overseas'),
+          lastCheckedAt: state.lastCheckedAt ?? null,
+        });
+      }
     }
 
     abnormalNodes.sort((a, b) => {
       const sevDiff = NODE_STATUS_SEVERITY[b.status] - NODE_STATUS_SEVERITY[a.status];
       if (sevDiff !== 0) return sevDiff;
+      const scopeDiff =
+        GFW_BLOCK_SCOPE_SEVERITY[b.gfwBlockScope] - GFW_BLOCK_SCOPE_SEVERITY[a.gfwBlockScope];
+      if (scopeDiff !== 0) return scopeDiff;
       return (b.lastCheckedAt ?? 0) - (a.lastCheckedAt ?? 0);
+    });
+
+    nodeLatencyMatrix.sort((a, b) => {
+      const rankDiff = MATRIX_STATUS_SORT_RANK[b.status] - MATRIX_STATUS_SORT_RANK[a.status];
+      if (rankDiff !== 0) return rankDiff;
+      const scopeDiff =
+        GFW_BLOCK_SCOPE_SEVERITY[b.gfwBlockScope] - GFW_BLOCK_SCOPE_SEVERITY[a.gfwBlockScope];
+      if (scopeDiff !== 0) return scopeDiff;
+      return a.name.localeCompare(b.name, 'zh-CN');
     });
 
     const providers = allProviders.map((p) => {
@@ -164,6 +335,7 @@ export function createDashboardRoutes(): Hono<ApiAppEnv> {
         byStatus,
       },
       abnormalNodes: abnormalNodes.slice(0, 50),
+      nodeLatencyMatrix,
       providers,
       latestBatches,
       dlqPendingCount: Number(pendingDlqRow?.count ?? 0),

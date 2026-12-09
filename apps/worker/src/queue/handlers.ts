@@ -1,5 +1,9 @@
 import {
   CheckTypeSchema,
+  DualStackPolicySchema,
+  IpProtocolSchema,
+  IpProtocolSourceSchema,
+  IpVersionOverrideSchema,
   NodeStatusSchema,
   PollingConfigSchema,
   ProbeCapabilitySchema,
@@ -7,10 +11,20 @@ import {
   ProbeSelectionSchema,
   StagesConfigSchema,
   ThresholdsSchema,
+  isValidIpv4,
+  isValidIpv6,
+  normalizeHost,
+  normalizeNodeStatus,
   type CheckType,
+  type DualStackPolicy,
+  type GfwBlockScope,
+  type IpProtocol,
+  type IpProtocolSource,
+  type IpVersionOverride,
   type NodeStatus,
   type NormalizedObservation,
   type ObservationErrorClass,
+  type PlanDualStackPolicy,
   type PollingConfig,
   type ProbeCapability,
   type ProbeGroup,
@@ -19,7 +33,7 @@ import {
   type StagesConfig,
   type Thresholds,
 } from '@nodecheck/shared';
-import { and, eq, gte, inArray, ne, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { createDb, type AppDb } from '../db/client';
 import {
   appSettings,
@@ -33,14 +47,26 @@ import {
   notificationChannels,
   notificationLogs,
   notificationPolicies,
+  outboxEvents,
   probeCatalogCache,
   probeObservations,
   providerAccounts,
-  outboxEvents,
+  selfHostedAgents,
 } from '../db/schema';
+import {
+  DEFAULT_DNS_CACHE_TTL_SEC,
+  DEFAULT_DOH_ENDPOINTS,
+  SubrequestBudget,
+  clampDnsCacheTtlSec,
+  queryDohRecords,
+  resolveEffectiveIpVersions,
+  resolveNodeIpProtocolFromDoh,
+} from '../dns/doh';
 import {
   RULE_VERSION,
   isAbnormalNodeStatus,
+  normalizeEvidenceSummary,
+  normalizeGfwBlockScope,
   rollupNodeCurrentState,
   type NodePlanStateRow,
 } from '../engine/rollup';
@@ -58,6 +84,10 @@ import {
 } from '../notifications/channels';
 import {
   evaluateNotificationPolicyDetailed,
+  formatCnLatencySummary,
+  maskGfwBlockScopeForStatus,
+  maskRemediationHintForStatus,
+  resolveBlockScopeEscalationKind,
   type AggregationMode,
   type BatchNodeResultInput,
   type ContentMode,
@@ -71,12 +101,15 @@ import {
 import {
   checkProviderBudgetAndCircuit,
   extractBtProbeDefaultNodeIds,
+  extractProviderIpv6Mode,
+  extractProviderIpv6SupportedProbeCodes,
   getProviderAdapter,
   recordProviderError,
   recordProviderSuccess,
   type ProviderAccountRow,
   type ProviderAdapterDeps,
 } from '../providers/registry';
+import { hasSelfHostedIpv6AgentForGroup } from '../providers/self-hosted';
 import {
   isProviderError,
   ProviderError,
@@ -99,10 +132,14 @@ export const POLL_DUE_TOLERANCE_MS = 2_000;
 export const MIN_POLL_DELAY_SEC = 10;
 export const MAX_POLL_DELAY_SEC = 300;
 export const DEFAULT_SUBMIT_TIMEOUT_MS = 10_000;
+export const MAX_DNS_REFRESH_HOSTS_PER_CHUNK = 10;
+export const MAX_DNS_REFRESH_SUBREQUESTS_PER_CHUNK = 20;
+export const REVIEW_DOH_STALE_MS = 900_000; // 15 minutes
+export const REVIEW_DOH_MAX_HOSTS = 6;
 
-const D1_TASK_INSERT_CHUNK_SIZE = 4; // 4 * 22 cols = 88 (< 100 D1 param limit)
+const D1_TASK_INSERT_CHUNK_SIZE = 4; // 4 * 24 cols = 96 (< 100 D1 param limit)
 const D1_OBS_INSERT_CHUNK_SIZE = 4; // 4 * 22 cols = 88 (< 100 D1 param limit)
-const D1_SUMMARY_INSERT_CHUNK_SIZE = 7; // 7 * 12 cols = 84 (< 100 D1 param limit)
+const D1_SUMMARY_INSERT_CHUNK_SIZE = 6; // 6 * 14 cols = 84 (< 100 D1 param limit)
 const D1_OUTBOX_INSERT_CHUNK_SIZE = 10; // 10 * 9 cols = 90 (< 100 D1 param limit)
 const D1_NLOG_INSERT_CHUNK_SIZE = 9; // 9 * 10 cols = 90 (< 100 D1 param limit)
 const D1_IN_CHUNK_SIZE = 50;
@@ -136,6 +173,8 @@ export interface ControlTarget {
 export interface ControlTargetsConfig {
   domestic: ControlTarget[];
   overseas: ControlTarget[];
+  domesticV6: ControlTarget[];
+  overseasV6: ControlTarget[];
 }
 
 export const DEFAULT_CONTROL_TARGETS: ControlTargetsConfig = {
@@ -147,12 +186,25 @@ export const DEFAULT_CONTROL_TARGETS: ControlTargetsConfig = {
     { host: '1.1.1.1', port: 443 },
     { host: '8.8.8.8', port: 443 },
   ],
+  domesticV6: [
+    { host: '2400:3200::1', port: 443 },
+    { host: '2402:4e00::1', port: 443 },
+  ],
+  overseasV6: [
+    { host: '2606:4700:4700::1111', port: 443 },
+    { host: '2001:4860:4860::8888', port: 443 },
+  ],
 };
 
 export interface RuntimeSettings {
   defaultTimezone: string;
   defaultPollingConfig: PollingConfig;
   controlTargets: ControlTargetsConfig;
+  dohEndpoints: string[];
+  dnsCacheDefaultTtlSec: number;
+  defaultDualStackPolicy: DualStackPolicy;
+  globalAuxDiagnosticPorts: number[];
+  ipv6FallbackProviderIds: string[];
 }
 
 export interface BatchNodeSnapshot {
@@ -163,6 +215,13 @@ export interface BatchNodeSnapshot {
   sni: string | null;
   endpointKey: string;
   probeCapability: ProbeCapability;
+  tags?: string[];
+  ipVersionOverride?: IpVersionOverride;
+  detectedIpProtocol?: IpProtocol;
+  ipProtocolSource?: IpProtocolSource;
+  dnsResolvedIpv4?: string[];
+  dnsResolvedIpv6?: string[];
+  auxDiagnosticPorts?: number[];
 }
 
 export interface BatchSnapshot {
@@ -174,6 +233,8 @@ export interface BatchSnapshot {
   thresholds: Thresholds;
   notificationPolicyId: string | null;
   controlTargets: ControlTargetsConfig;
+  defaultDualStackPolicy?: DualStackPolicy;
+  ipv6FallbackProviderIds?: string[];
   nodes: BatchNodeSnapshot[];
 }
 
@@ -203,11 +264,19 @@ export interface QueueNotifyPayload {
   reason?: string;
 }
 
+export interface QueueDnsRefreshPayload {
+  type: 'queue_dns_refresh';
+  nodeIds?: string[];
+  hosts?: string[];
+  force?: boolean;
+}
+
 export type QueuePayload =
   | QueueSubmitChunkPayload
   | QueuePollChunkPayload
   | QueueFinalizeBatchPayload
-  | QueueNotifyPayload;
+  | QueueNotifyPayload
+  | QueueDnsRefreshPayload;
 
 export type AdapterFactoryOverride = (
   account: ProviderAccountRow,
@@ -227,6 +296,7 @@ export interface EngineExecutionOptions {
   emailBinding?: EmailBindingLike;
   nowMs?: number;
   fetchImpl?: typeof fetch;
+  dohFetch?: typeof fetch;
   logger?: Logger;
   leaseOwner?: string;
 }
@@ -354,12 +424,49 @@ export function parseControlTargets(raw: unknown): ControlTargetsConfig {
     return {
       domestic: [...DEFAULT_CONTROL_TARGETS.domestic],
       overseas: [...DEFAULT_CONTROL_TARGETS.overseas],
+      domesticV6: [...DEFAULT_CONTROL_TARGETS.domesticV6],
+      overseasV6: [...DEFAULT_CONTROL_TARGETS.overseasV6],
     };
   }
   return {
     domestic: parseControlTargetList(raw.domestic, [...DEFAULT_CONTROL_TARGETS.domestic]),
     overseas: parseControlTargetList(raw.overseas, [...DEFAULT_CONTROL_TARGETS.overseas]),
+    domesticV6: parseControlTargetList(raw.domesticV6, [...DEFAULT_CONTROL_TARGETS.domesticV6]),
+    overseasV6: parseControlTargetList(raw.overseasV6, [...DEFAULT_CONTROL_TARGETS.overseasV6]),
   };
+}
+
+function parseUniqueStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseAuxPortList(raw: unknown): number[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (typeof item === 'number' && Number.isInteger(item) && item >= 1 && item <= 65535) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  return out;
 }
 
 export async function loadRuntimeSettings(db: AppDb): Promise<RuntimeSettings> {
@@ -403,10 +510,34 @@ export async function loadRuntimeSettings(db: AppDb): Promise<RuntimeSettings> {
     ? pollingParsed.data
     : PollingConfigSchema.parse({});
 
+  const parsedDohEndpoints = parseUniqueStringList(parsed.dohEndpoints).filter((u) =>
+    /^https:\/\//i.test(u),
+  );
+  const dohEndpoints =
+    parsedDohEndpoints.length > 0 ? parsedDohEndpoints : [...DEFAULT_DOH_ENDPOINTS];
+
+  const dnsCacheDefaultTtlSec = clampDnsCacheTtlSec(
+    typeof parsed.dnsCacheDefaultTtlSec === 'number' ? parsed.dnsCacheDefaultTtlSec : undefined,
+    DEFAULT_DNS_CACHE_TTL_SEC,
+  );
+
+  const dualStackParsed = DualStackPolicySchema.safeParse(parsed.defaultDualStackPolicy);
+  const defaultDualStackPolicy: DualStackPolicy = dualStackParsed.success
+    ? dualStackParsed.data
+    : 'dual_both';
+
+  const globalAuxDiagnosticPorts = parseAuxPortList(parsed.globalAuxDiagnosticPorts);
+  const ipv6FallbackProviderIds = parseUniqueStringList(parsed.ipv6FallbackProviderIds);
+
   return {
     defaultTimezone,
     defaultPollingConfig,
     controlTargets: parseControlTargets(parsed.controlTargets),
+    dohEndpoints,
+    dnsCacheDefaultTtlSec,
+    defaultDualStackPolicy,
+    globalAuxDiagnosticPorts,
+    ipv6FallbackProviderIds,
   };
 }
 
@@ -451,6 +582,9 @@ export function parseBatchSnapshot(rawJson: string | null | undefined): BatchSna
         typeof n.endpointKey === 'string'
       ) {
         const cap = ProbeCapabilitySchema.safeParse(n.probeCapability);
+        const overrideRes = IpVersionOverrideSchema.safeParse(n.ipVersionOverride);
+        const detectedRes = IpProtocolSchema.safeParse(n.detectedIpProtocol);
+        const sourceRes = IpProtocolSourceSchema.safeParse(n.ipProtocolSource);
         nodesList.push({
           id: n.id,
           name: typeof n.name === 'string' ? n.name : n.id,
@@ -459,10 +593,28 @@ export function parseBatchSnapshot(rawJson: string | null | undefined): BatchSna
           sni: typeof n.sni === 'string' ? n.sni : null,
           endpointKey: n.endpointKey,
           probeCapability: cap.success ? cap.data : 'tcp_supported',
+          ...(Array.isArray(n.tags) ? { tags: parseUniqueStringList(n.tags) } : {}),
+          ...(overrideRes.success ? { ipVersionOverride: overrideRes.data } : {}),
+          ...(detectedRes.success ? { detectedIpProtocol: detectedRes.data } : {}),
+          ...(sourceRes.success ? { ipProtocolSource: sourceRes.data } : {}),
+          ...(Array.isArray(n.dnsResolvedIpv4)
+            ? { dnsResolvedIpv4: parseUniqueStringList(n.dnsResolvedIpv4) }
+            : {}),
+          ...(Array.isArray(n.dnsResolvedIpv6)
+            ? { dnsResolvedIpv6: parseUniqueStringList(n.dnsResolvedIpv6) }
+            : {}),
+          ...(Array.isArray(n.auxDiagnosticPorts)
+            ? { auxDiagnosticPorts: parseAuxPortList(n.auxDiagnosticPorts) }
+            : {}),
         });
       }
     }
   }
+
+  const dualStackRes = DualStackPolicySchema.safeParse(obj.defaultDualStackPolicy);
+  const fallbackIds = Array.isArray(obj.ipv6FallbackProviderIds)
+    ? parseUniqueStringList(obj.ipv6FallbackProviderIds)
+    : undefined;
 
   return {
     planName: typeof obj.planName === 'string' ? obj.planName : null,
@@ -474,6 +626,8 @@ export function parseBatchSnapshot(rawJson: string | null | undefined): BatchSna
     notificationPolicyId:
       typeof obj.notificationPolicyId === 'string' ? obj.notificationPolicyId : null,
     controlTargets: parseControlTargets(obj.controlTargets),
+    ...(dualStackRes.success ? { defaultDualStackPolicy: dualStackRes.data } : {}),
+    ...(fallbackIds !== undefined ? { ipv6FallbackProviderIds: fallbackIds } : {}),
     nodes: nodesList,
   };
 }
@@ -482,6 +636,33 @@ export function parseQueuePayload(raw: unknown): QueuePayload | null {
   if (!isPlainObject(raw) || typeof raw.type !== 'string') {
     return null;
   }
+
+  if (raw.type === 'queue_dns_refresh') {
+    if (
+      raw.nodeIds !== undefined &&
+      (!Array.isArray(raw.nodeIds) || !raw.nodeIds.every((id) => typeof id === 'string'))
+    ) {
+      return null;
+    }
+    if (
+      raw.hosts !== undefined &&
+      (!Array.isArray(raw.hosts) || !raw.hosts.every((h) => typeof h === 'string'))
+    ) {
+      return null;
+    }
+    const nodeIds = raw.nodeIds ? parseUniqueStringList(raw.nodeIds) : undefined;
+    const hosts = raw.hosts ? parseUniqueStringList(raw.hosts) : undefined;
+    if ((!nodeIds || nodeIds.length === 0) && (!hosts || hosts.length === 0)) {
+      return null;
+    }
+    return {
+      type: 'queue_dns_refresh',
+      ...(nodeIds && nodeIds.length > 0 ? { nodeIds } : {}),
+      ...(hosts && hosts.length > 0 ? { hosts } : {}),
+      ...(typeof raw.force === 'boolean' ? { force: raw.force } : {}),
+    };
+  }
+
   const batchId = raw.batchId;
   if (typeof batchId !== 'string' || batchId.trim().length === 0) {
     return null;
@@ -522,6 +703,972 @@ export function parseQueuePayload(raw: unknown): QueuePayload | null {
     default:
       return null;
   }
+}
+
+export interface RoutingTaskSpec {
+  providerAccountId: string;
+  checkType: CheckType;
+  targetHost: string;
+  targetPort?: number | null;
+  targetSni?: string | null;
+  targetIpVersion: 4 | 6;
+  resolvedTargetIp?: string | null;
+  probeSelection: ProbeSelection;
+}
+
+export interface RoutedTaskSpec extends RoutingTaskSpec {
+  routedFromPrimary: boolean;
+}
+
+export interface RoutingProviderAccount {
+  id: string;
+  providerType: string;
+  enabled: number | boolean;
+  configJson?: string | null;
+  capabilitiesJson?: string | null;
+  pauseReason?: string | null;
+  pausedUntil?: number | null;
+  /** Optional pre-checked guard allowance (overrides enabled/pause checks when provided). */
+  available?: boolean;
+}
+
+export interface RoutingProbeCatalogEntry {
+  probeCode: string;
+  probeGroup: ProbeGroup;
+  supportsIpv6?: boolean | number;
+  online?: boolean | number;
+}
+
+export interface RoutingSelfHostedAgent {
+  id: string;
+  probeGroup: ProbeGroup;
+  supportsIpv6: boolean | number;
+  supportsIcmp?: boolean | number;
+  supportsCustomSniTls?: boolean | number;
+  enabled?: boolean | number;
+  online: boolean | number;
+}
+
+export function resolveEffectiveDualStackPolicy(
+  planPolicy: PlanDualStackPolicy | undefined,
+  runtimeDefault: DualStackPolicy,
+): DualStackPolicy {
+  if (planPolicy && planPolicy !== 'inherit') {
+    return planPolicy;
+  }
+  return runtimeDefault;
+}
+
+export function resolveNodeEffectiveIpVersionsForBatch(
+  node: Pick<
+    BatchNodeSnapshot,
+    'host' | 'name' | 'tags' | 'ipVersionOverride' | 'detectedIpProtocol' | 'ipProtocolSource'
+  >,
+  dualStackPolicy: DualStackPolicy,
+): Array<4 | 6> {
+  const override: IpVersionOverride = node.ipVersionOverride ?? 'auto';
+  let detected: IpProtocol = node.detectedIpProtocol ?? 'unknown';
+  let source: IpProtocolSource = node.ipProtocolSource ?? 'unknown';
+
+  // Layer 1 literal IP resolution is always zero-network and authoritative when auto + unknown
+  if (override === 'auto' && detected === 'unknown') {
+    const normalized = normalizeHost(node.host);
+    if (isValidIpv6(normalized)) {
+      detected = 'ipv6';
+      source = 'literal';
+    } else if (isValidIpv4(normalized)) {
+      detected = 'ipv4';
+      source = 'literal';
+    }
+  }
+
+  return resolveEffectiveIpVersions(
+    {
+      ipVersionOverride: override,
+      detectedIpProtocol: detected,
+      ipProtocolSource: source,
+      name: node.name,
+      host: node.host,
+      tags: node.tags,
+    },
+    dualStackPolicy,
+  );
+}
+
+export function resolveNodeTargetIpForVersion(
+  node: Pick<BatchNodeSnapshot, 'host' | 'dnsResolvedIpv4' | 'dnsResolvedIpv6'>,
+  targetIpVersion: 4 | 6,
+): string | null {
+  const normalized = normalizeHost(node.host);
+  if (targetIpVersion === 6) {
+    if (isValidIpv6(normalized)) {
+      return normalized;
+    }
+    const candidate = node.dnsResolvedIpv6?.[0];
+    if (candidate) {
+      const normCand = normalizeHost(candidate);
+      if (isValidIpv6(normCand)) {
+        return normCand;
+      }
+    }
+    return null;
+  }
+
+  if (isValidIpv4(normalized)) {
+    return normalized;
+  }
+  const candidate = node.dnsResolvedIpv4?.[0];
+  if (candidate) {
+    const normCand = normalizeHost(candidate);
+    if (isValidIpv4(normCand)) {
+      return normCand;
+    }
+  }
+  return null;
+}
+
+export function intersectIpVersions(
+  nodeIpVersions: ReadonlyArray<4 | 6>,
+  selectionIpVersion: 4 | 6 | 'auto' | undefined,
+): Array<4 | 6> {
+  if (selectionIpVersion === 4 || selectionIpVersion === 6) {
+    return nodeIpVersions.includes(selectionIpVersion) ? [selectionIpVersion] : [];
+  }
+  return [...nodeIpVersions];
+}
+
+function normalizeCodeForProvider(providerType: string, rawCode: string): string {
+  const trimmed = rawCode.trim();
+  if (providerType === 'bt_probe' && trimmed.toLowerCase().startsWith('bt:')) {
+    return trimmed.slice(3).trim();
+  }
+  if (providerType === 'tcptest' && trimmed.toLowerCase().startsWith('tcpt:')) {
+    return trimmed.slice(5).trim();
+  }
+  return trimmed;
+}
+
+function isRoutingAccountAvailable(account: RoutingProviderAccount, nowMs: number): boolean {
+  if (account.available !== undefined) {
+    return account.available;
+  }
+  if (account.enabled === false || account.enabled === 0) {
+    return false;
+  }
+  if (account.pauseReason === 'quota_exhausted' || account.pauseReason === 'daily_budget') {
+    if (account.pausedUntil === null || account.pausedUntil === undefined || account.pausedUntil > nowMs) {
+      return false;
+    }
+  } else if (account.pauseReason === 'circuit_open') {
+    if (account.pausedUntil === null || account.pausedUntil === undefined || account.pausedUntil > nowMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseAccountConfigSafe(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || raw.trim().length === 0) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Per-group IPv6 capability routing (Spec §6.2.3):
+ * - For `targetIpVersion === 4`: keeps primary account untouched when available.
+ * - For `targetIpVersion === 6`: maps `probeCodes` -> `groups` via `probeCatalogByAccount`,
+ *   checks primary provider IPv6 capability per group, and greedily routes unsupported groups
+ *   to the first available fallback in `fallbackAccounts` (stripping provider-specific `probeCodes`).
+ * - NEVER silently downgrades IPv6 to IPv4.
+ */
+export function routeTaskForIpVersion(
+  taskSpec: RoutingTaskSpec,
+  primaryAccount: RoutingProviderAccount | null | undefined,
+  fallbackAccounts: ReadonlyArray<RoutingProviderAccount>,
+  probeCatalogByAccount: ReadonlyMap<string, ReadonlyArray<RoutingProbeCatalogEntry>>,
+  selfHostedAgentsByAccount: ReadonlyMap<string, ReadonlyArray<RoutingSelfHostedAgent>>,
+  nowMs: number = Date.now(),
+): RoutedTaskSpec[] {
+  if (taskSpec.targetIpVersion === 4) {
+    if (!primaryAccount || !isRoutingAccountAvailable(primaryAccount, nowMs)) {
+      return [];
+    }
+    return [
+      {
+        ...taskSpec,
+        providerAccountId: primaryAccount.id,
+        routedFromPrimary: false,
+      },
+    ];
+  }
+
+  const hasValidIpv6Target =
+    (typeof taskSpec.resolvedTargetIp === 'string' &&
+      isValidIpv6(normalizeHost(taskSpec.resolvedTargetIp))) ||
+    isValidIpv6(normalizeHost(taskSpec.targetHost));
+
+  const accountSupportsGroup = (
+    account: RoutingProviderAccount,
+    group: ProbeGroup,
+    isPrimary: boolean,
+    requestedNormCodes?: ReadonlySet<string>,
+  ): boolean => {
+    if (!isRoutingAccountAvailable(account, nowMs)) {
+      return false;
+    }
+
+    const cfg = parseAccountConfigSafe(account.configJson);
+    const ipv6Mode = extractProviderIpv6Mode(cfg, account.providerType);
+    if (ipv6Mode === 'disabled') {
+      return false;
+    }
+
+    if (account.providerType === 'globalping') {
+      if (taskSpec.checkType === 'tls_sni') {
+        return false;
+      }
+      return true;
+    }
+
+    if (account.providerType === 'self_hosted') {
+      const agents = selfHostedAgentsByAccount.get(account.id) ?? [];
+      const filteredAgents =
+        isPrimary && requestedNormCodes && requestedNormCodes.size > 0
+          ? agents.filter((a) => requestedNormCodes.has(a.id))
+          : agents;
+      return hasSelfHostedIpv6AgentForGroup(filteredAgents, group, taskSpec.checkType);
+    }
+
+    if (account.providerType === 'bt_probe' || account.providerType === 'tcptest') {
+      const explicitV6Codes = new Set(
+        extractProviderIpv6SupportedProbeCodes(cfg, account.providerType),
+      );
+      const catalog = probeCatalogByAccount.get(account.id) ?? [];
+
+      if (ipv6Mode === 'literal_pass_through') {
+        if (taskSpec.checkType === 'tls_sni') {
+          return false;
+        }
+        if (taskSpec.checkType !== 'dns' && !hasValidIpv6Target) {
+          return false;
+        }
+        const matchingCatalog = catalog.filter((entry) => {
+          const isOnline = entry.online === undefined ? true : entry.online === true || entry.online === 1;
+          if (!isOnline || entry.probeGroup !== group) {
+            return false;
+          }
+          const normCode = normalizeCodeForProvider(account.providerType, entry.probeCode);
+          const supportsV6 =
+            entry.supportsIpv6 === true ||
+            entry.supportsIpv6 === 1 ||
+            explicitV6Codes.has(normCode);
+          if (!supportsV6) {
+            return false;
+          }
+          if (isPrimary && requestedNormCodes && requestedNormCodes.size > 0) {
+            return requestedNormCodes.has(normCode);
+          }
+          return true;
+        });
+        return matchingCatalog.length > 0;
+      }
+
+      // native_param: mirror AsyncCreditProviderAdapter — inspect catalog whenever
+      // explicitV6Codes are configured OR any online catalog entry declares supportsIpv6
+      const hasCatalogOrExplicitV6 =
+        catalog.length > 0 &&
+        (explicitV6Codes.size > 0 ||
+          catalog.some((e) => {
+            const isOnline = e.online === undefined ? true : e.online === true || e.online === 1;
+            return isOnline && (e.supportsIpv6 === true || e.supportsIpv6 === 1);
+          }));
+      if (hasCatalogOrExplicitV6) {
+        return catalog.some((entry) => {
+          const isOnline =
+            entry.online === undefined ? true : entry.online === true || entry.online === 1;
+          if (!isOnline || entry.probeGroup !== group) {
+            return false;
+          }
+          const normCode = normalizeCodeForProvider(account.providerType, entry.probeCode);
+          const supportsV6 =
+            entry.supportsIpv6 === true ||
+            entry.supportsIpv6 === 1 ||
+            explicitV6Codes.has(normCode);
+          if (!supportsV6) {
+            return false;
+          }
+          if (isPrimary && requestedNormCodes && requestedNormCodes.size > 0) {
+            return requestedNormCodes.has(normCode);
+          }
+          return true;
+        });
+      }
+      return true;
+    }
+
+    return false;
+  };
+
+  const rawCodes = (taskSpec.probeSelection.probeCodes ?? [])
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+  const primaryProviderType = primaryAccount?.providerType ?? 'globalping';
+  const primaryNormCodes =
+    rawCodes.length > 0
+      ? new Set(rawCodes.map((c) => normalizeCodeForProvider(primaryProviderType, c)))
+      : undefined;
+
+  // Map primary probeCodes -> groups via probeCatalogByAccount & selfHostedAgentsByAccount
+  const primaryCodeToGroup = new Map<string, ProbeGroup>();
+  if (primaryAccount) {
+    for (const entry of probeCatalogByAccount.get(primaryAccount.id) ?? []) {
+      const raw = entry.probeCode.trim();
+      const norm = normalizeCodeForProvider(primaryAccount.providerType, raw);
+      if (raw) primaryCodeToGroup.set(raw, entry.probeGroup);
+      if (norm) primaryCodeToGroup.set(norm, entry.probeGroup);
+    }
+    for (const agent of selfHostedAgentsByAccount.get(primaryAccount.id) ?? []) {
+      primaryCodeToGroup.set(agent.id, agent.probeGroup);
+    }
+  }
+
+  const derivedGroups: ProbeGroup[] = [];
+  const seenDerivedGroups = new Set<ProbeGroup>();
+  const addGroup = (g: ProbeGroup) => {
+    if (!seenDerivedGroups.has(g)) {
+      seenDerivedGroups.add(g);
+      derivedGroups.push(g);
+    }
+  };
+
+  if (rawCodes.length > 0) {
+    for (const code of rawCodes) {
+      const norm = normalizeCodeForProvider(primaryProviderType, code);
+      const mapped = primaryCodeToGroup.get(code) ?? primaryCodeToGroup.get(norm);
+      if (mapped) {
+        addGroup(mapped);
+      } else if (primaryProviderType === 'bt_probe' && /^-\d+$/.test(norm)) {
+        addGroup('overseas');
+      }
+    }
+    for (const g of taskSpec.probeSelection.groups ?? []) {
+      addGroup(g);
+    }
+    if (derivedGroups.length === 0) {
+      addGroup('other');
+    }
+  } else if (taskSpec.probeSelection.groups && taskSpec.probeSelection.groups.length > 0) {
+    for (const g of taskSpec.probeSelection.groups) {
+      addGroup(g);
+    }
+  } else {
+    addGroup('other');
+  }
+
+  if (derivedGroups.length === 0) {
+    return [];
+  }
+
+  const buckets = new Map<
+    string,
+    { account: RoutingProviderAccount; groups: ProbeGroup[]; isPrimary: boolean }
+  >();
+
+  const assignGroup = (account: RoutingProviderAccount, group: ProbeGroup, isPrimary: boolean) => {
+    let bucket = buckets.get(account.id);
+    if (!bucket) {
+      bucket = { account, groups: [], isPrimary };
+      buckets.set(account.id, bucket);
+    }
+    if (!bucket.groups.includes(group)) {
+      bucket.groups.push(group);
+    }
+  };
+
+  for (const group of derivedGroups) {
+    if (primaryAccount && accountSupportsGroup(primaryAccount, group, true, primaryNormCodes)) {
+      assignGroup(primaryAccount, group, true);
+      continue;
+    }
+
+    for (const fb of fallbackAccounts) {
+      if (primaryAccount && fb.id === primaryAccount.id) {
+        continue;
+      }
+      if (accountSupportsGroup(fb, group, false, undefined)) {
+        assignGroup(fb, group, false);
+        break;
+      }
+    }
+  }
+
+  const routed: RoutedTaskSpec[] = [];
+  for (const { account, groups, isPrimary } of buckets.values()) {
+    if (isPrimary && rawCodes.length > 0) {
+      // Preserve matching primary probeCodes only when staying on primary
+      const keptCodes = rawCodes.filter((code) => {
+        const norm = normalizeCodeForProvider(account.providerType, code);
+        const mapped = primaryCodeToGroup.get(code) ?? primaryCodeToGroup.get(norm);
+        return mapped ? groups.includes(mapped) : false;
+      });
+      const selection: ProbeSelection =
+        keptCodes.length > 0
+          ? {
+              probeCodes: keptCodes,
+              ...(taskSpec.probeSelection.limitPerGroup !== undefined
+                ? { limitPerGroup: taskSpec.probeSelection.limitPerGroup }
+                : {}),
+              ...(taskSpec.probeSelection.ipVersion !== undefined
+                ? { ipVersion: taskSpec.probeSelection.ipVersion }
+                : {}),
+            }
+          : {
+              groups,
+              ...(taskSpec.probeSelection.limitPerGroup !== undefined
+                ? { limitPerGroup: taskSpec.probeSelection.limitPerGroup }
+                : {}),
+              ...(taskSpec.probeSelection.ipVersion !== undefined
+                ? { ipVersion: taskSpec.probeSelection.ipVersion }
+                : {}),
+            };
+      routed.push({
+        ...taskSpec,
+        providerAccountId: account.id,
+        probeSelection: selection,
+        routedFromPrimary: false,
+      });
+    } else {
+      // Strip provider-specific probeCodes when falling back or using group selection
+      const selection: ProbeSelection = {
+        groups,
+        ...(taskSpec.probeSelection.limitPerGroup !== undefined
+          ? { limitPerGroup: taskSpec.probeSelection.limitPerGroup }
+          : !isPrimary
+            ? { limitPerGroup: 1 }
+            : {}),
+        ...(!isPrimary
+          ? { ipVersion: 6 }
+          : taskSpec.probeSelection.ipVersion !== undefined
+            ? { ipVersion: taskSpec.probeSelection.ipVersion }
+            : {}),
+      };
+      routed.push({
+        ...taskSpec,
+        providerAccountId: account.id,
+        probeSelection: selection,
+        routedFromPrimary: !isPrimary,
+      });
+    }
+  }
+
+  return routed;
+}
+
+export interface Ipv6RoutingContext {
+  accountsById: Map<string, RoutingProviderAccount>;
+  rawAccountsById: Map<string, ProviderAccountRow>;
+  fallbackAccounts: RoutingProviderAccount[];
+  probeCatalogByAccount: Map<string, RoutingProbeCatalogEntry[]>;
+  selfHostedAgentsByAccount: Map<string, RoutingSelfHostedAgent[]>;
+}
+
+export async function loadIpv6RoutingContext(
+  db: AppDb,
+  primaryProviderIds: readonly string[],
+  ipv6FallbackProviderIds: readonly string[],
+  nowMs: number,
+  precheckedAllowedIds?: ReadonlySet<string>,
+  opts?: { skipCatalogAndAgents?: boolean },
+): Promise<Ipv6RoutingContext> {
+  const allIds = [...new Set([...primaryProviderIds, ...ipv6FallbackProviderIds])];
+  const rawAccountsById = await loadProviderAccountsMap(db, allIds);
+  const accountsById = new Map<string, RoutingProviderAccount>();
+
+  for (const id of allIds) {
+    const row = rawAccountsById.get(id);
+    if (!row) continue;
+    let available: boolean;
+    if (precheckedAllowedIds && primaryProviderIds.includes(id)) {
+      available = precheckedAllowedIds.has(id);
+    } else {
+      const guard = await checkProviderBudgetAndCircuit(db, id, nowMs);
+      available = guard.allowed;
+    }
+    accountsById.set(id, {
+      id: row.id,
+      providerType: row.providerType,
+      enabled: row.enabled,
+      configJson: row.configJson,
+      capabilitiesJson: row.capabilitiesJson,
+      pauseReason: row.pauseReason,
+      pausedUntil: row.pausedUntil,
+      available,
+    });
+  }
+
+  const fallbackAccounts: RoutingProviderAccount[] = [];
+  for (const fbId of ipv6FallbackProviderIds) {
+    const acc = accountsById.get(fbId);
+    if (acc) {
+      fallbackAccounts.push(acc);
+    }
+  }
+
+  const probeCatalogByAccount = new Map<string, RoutingProbeCatalogEntry[]>();
+  const selfHostedAgentsByAccount = new Map<string, RoutingSelfHostedAgent[]>();
+
+  if (!opts?.skipCatalogAndAgents && allIds.length > 0) {
+    for (const chunk of chunkArray(allIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select({
+          providerAccountId: probeCatalogCache.providerAccountId,
+          probeCode: probeCatalogCache.probeCode,
+          probeGroup: probeCatalogCache.probeGroup,
+          supportsIpv6: probeCatalogCache.supportsIpv6,
+          online: probeCatalogCache.online,
+        })
+        .from(probeCatalogCache)
+        .where(inArray(probeCatalogCache.providerAccountId, chunk))
+        .all();
+      for (const r of rows) {
+        const parsedGroup = ProbeGroupSchema.safeParse(r.probeGroup);
+        if (!parsedGroup.success) continue;
+        let list = probeCatalogByAccount.get(r.providerAccountId);
+        if (!list) {
+          list = [];
+          probeCatalogByAccount.set(r.providerAccountId, list);
+        }
+        list.push({
+          probeCode: r.probeCode,
+          probeGroup: parsedGroup.data,
+          supportsIpv6: r.supportsIpv6 === 1,
+          online: r.online !== 0,
+        });
+      }
+    }
+
+    const selfHostedIds = allIds.filter(
+      (id) => rawAccountsById.get(id)?.providerType === 'self_hosted',
+    );
+    for (const chunk of chunkArray(selfHostedIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select({
+          id: selfHostedAgents.id,
+          providerAccountId: selfHostedAgents.providerAccountId,
+          probeGroup: selfHostedAgents.probeGroup,
+          supportsIpv6: selfHostedAgents.supportsIpv6,
+          supportsIcmp: selfHostedAgents.supportsIcmp,
+          supportsCustomSniTls: selfHostedAgents.supportsCustomSniTls,
+          enabled: selfHostedAgents.enabled,
+          online: selfHostedAgents.online,
+        })
+        .from(selfHostedAgents)
+        .where(inArray(selfHostedAgents.providerAccountId, chunk))
+        .all();
+      for (const r of rows) {
+        const parsedGroup = ProbeGroupSchema.safeParse(r.probeGroup);
+        if (!parsedGroup.success) continue;
+        let list = selfHostedAgentsByAccount.get(r.providerAccountId);
+        if (!list) {
+          list = [];
+          selfHostedAgentsByAccount.set(r.providerAccountId, list);
+        }
+        list.push({
+          id: r.id,
+          probeGroup: parsedGroup.data,
+          supportsIpv6: r.supportsIpv6,
+          supportsIcmp: r.supportsIcmp,
+          supportsCustomSniTls: r.supportsCustomSniTls,
+          enabled: r.enabled,
+          online: r.online,
+        });
+      }
+    }
+  }
+
+  return {
+    accountsById,
+    rawAccountsById,
+    fallbackAccounts,
+    probeCatalogByAccount,
+    selfHostedAgentsByAccount,
+  };
+}
+
+export interface RefreshNodesDohOptions {
+  budget: SubrequestBudget;
+  maxUniqueHosts: number;
+  endpoints: readonly string[];
+  defaultTtlSec: number;
+  nowMs: number;
+  force?: boolean;
+  staleBeforeMs?: number;
+  fetchImpl?: typeof fetch;
+  logger?: Logger;
+}
+
+export interface RefreshNodesDohResult {
+  refreshedHostCount: number;
+  updatedNodeCount: number;
+  updatedNodesById: Map<string, typeof nodes.$inferSelect>;
+  skippedDueToBudget: number;
+}
+
+function parseNodeOverrideSafe(raw: string | null | undefined): IpVersionOverride {
+  const parsed = IpVersionOverrideSchema.safeParse(raw);
+  return parsed.success ? parsed.data : 'auto';
+}
+
+export async function refreshNodesDoh(
+  db: AppDb,
+  targetNodes: ReadonlyArray<typeof nodes.$inferSelect>,
+  opts: RefreshNodesDohOptions,
+): Promise<RefreshNodesDohResult> {
+  const updatedNodesById = new Map<string, typeof nodes.$inferSelect>();
+  let refreshedHostCount = 0;
+  let updatedNodeCount = 0;
+  let skippedDueToBudget = 0;
+
+  if (targetNodes.length === 0) {
+    return { refreshedHostCount, updatedNodeCount, updatedNodesById, skippedDueToBudget };
+  }
+
+  // 1. Handle literal IP nodes synchronously (0 fetch!)
+  const domainNodesByHost = new Map<string, Array<typeof nodes.$inferSelect>>();
+  for (const node of targetNodes) {
+    const normHost = normalizeHost(node.host);
+    if (isValidIpv4(normHost) || isValidIpv6(normHost)) {
+      if (node.detectedIpProtocol === 'unknown' || opts.force) {
+        const res = resolveNodeIpProtocolFromDoh(
+          {
+            host: node.host,
+            name: node.name,
+            tags: parseStringArrayJson(node.tagsJson),
+            ipVersionOverride: parseNodeOverrideSafe(node.ipVersionOverride),
+          },
+          { ok: true, ipv4: [], ipv6: [], minTtlSec: null },
+          opts.nowMs,
+          opts.defaultTtlSec,
+        );
+        const nextV4 = JSON.stringify(res.ipv4Addresses);
+        const nextV6 = JSON.stringify(res.ipv6Addresses);
+        const changed =
+          node.detectedIpProtocol !== res.detectedIpProtocol ||
+          node.ipProtocolSource !== res.ipProtocolSource ||
+          node.dnsResolvedIpv4Json !== nextV4 ||
+          node.dnsResolvedIpv6Json !== nextV6 ||
+          node.dnsConflictWarning !== res.conflictWarning;
+        if (changed) {
+          await db
+            .update(nodes)
+            .set({
+              detectedIpProtocol: res.detectedIpProtocol,
+              ipProtocolSource: res.ipProtocolSource,
+              dnsResolvedIpv4Json: nextV4,
+              dnsResolvedIpv6Json: nextV6,
+              dnsCheckedAt: res.checkedAt,
+              dnsTtlExpiresAt: res.ttlExpiresAt,
+              dnsConflictWarning: res.conflictWarning,
+              updatedAt: opts.nowMs,
+            })
+            .where(eq(nodes.id, node.id));
+          updatedNodeCount += 1;
+          updatedNodesById.set(node.id, {
+            ...node,
+            detectedIpProtocol: res.detectedIpProtocol,
+            ipProtocolSource: res.ipProtocolSource,
+            dnsResolvedIpv4Json: nextV4,
+            dnsResolvedIpv6Json: nextV6,
+            dnsCheckedAt: res.checkedAt,
+            dnsTtlExpiresAt: res.ttlExpiresAt,
+            dnsConflictWarning: res.conflictWarning,
+            updatedAt: opts.nowMs,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (!normHost) continue;
+    let bucket = domainNodesByHost.get(normHost);
+    if (!bucket) {
+      bucket = [];
+      domainNodesByHost.set(normHost, bucket);
+    }
+    bucket.push(node);
+  }
+
+  if (domainNodesByHost.size === 0 || opts.maxUniqueHosts <= 0) {
+    return { refreshedHostCount, updatedNodeCount, updatedNodesById, skippedDueToBudget };
+  }
+
+  // 2. Select domain hosts needing DoH refresh, prioritizing 'unknown' then oldest dnsCheckedAt
+  const candidates: Array<{
+    host: string;
+    nodes: Array<typeof nodes.$inferSelect>;
+    hasUnknown: boolean;
+    oldestCheckedAt: number;
+  }> = [];
+
+  for (const [host, hostNodes] of domainNodesByHost.entries()) {
+    let needsRefresh = false;
+    let hasUnknown = false;
+    let oldestCheckedAt = Number.MAX_SAFE_INTEGER;
+
+    for (const n of hostNodes) {
+      if (n.detectedIpProtocol === 'unknown') {
+        hasUnknown = true;
+      }
+      const checkedAt = n.dnsCheckedAt ?? 0;
+      if (checkedAt < oldestCheckedAt) {
+        oldestCheckedAt = checkedAt;
+      }
+      if (opts.force) {
+        needsRefresh = true;
+      } else if (opts.staleBeforeMs !== undefined) {
+        if (n.dnsCheckedAt === null || n.dnsCheckedAt < opts.staleBeforeMs) {
+          needsRefresh = true;
+        }
+      } else {
+        if (
+          n.dnsCheckedAt === null ||
+          n.dnsTtlExpiresAt === null ||
+          n.dnsTtlExpiresAt <= opts.nowMs
+        ) {
+          needsRefresh = true;
+        }
+      }
+    }
+
+    if (needsRefresh) {
+      candidates.push({ host, nodes: hostNodes, hasUnknown, oldestCheckedAt });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { refreshedHostCount, updatedNodeCount, updatedNodesById, skippedDueToBudget };
+  }
+
+  candidates.sort((a, b) => {
+    if (a.hasUnknown !== b.hasUnknown) {
+      return a.hasUnknown ? -1 : 1;
+    }
+    if (a.oldestCheckedAt !== b.oldestCheckedAt) {
+      return a.oldestCheckedAt - b.oldestCheckedAt;
+    }
+    return a.host < b.host ? -1 : a.host > b.host ? 1 : 0;
+  });
+
+  const capped = candidates.slice(0, Math.max(0, Math.floor(opts.maxUniqueHosts)));
+
+  await runWithConcurrency(capped, MAX_ADAPTER_CONCURRENCY, async (entry) => {
+    if (opts.budget.remaining() < 2) {
+      skippedDueToBudget += 1;
+      return;
+    }
+
+    const doh = await queryDohRecords(entry.host, {
+      endpoints: opts.endpoints,
+      budget: opts.budget,
+      fetchImpl: opts.fetchImpl,
+    });
+
+    if (doh.budgetExhausted && doh.error === 'Subrequest budget exhausted') {
+      skippedDueToBudget += 1;
+      return;
+    }
+
+    refreshedHostCount += 1;
+
+    for (const node of entry.nodes) {
+      // Preserve last known good protocol/IPs when a periodic/review DoH refresh hits a transient
+      // DoH failure (!doh.ok), while keeping 'unknown' strictly protected and forced refreshes authoritative.
+      if (!doh.ok && !opts.force && node.detectedIpProtocol !== 'unknown') {
+        const warnMsg = `DoH 刷新失败（${doh.error ?? 'unknown error'}），已保留上次有效解析缓存`;
+        const retryAt = opts.nowMs + 300_000;
+        await db
+          .update(nodes)
+          .set({
+            dnsCheckedAt: opts.nowMs,
+            dnsTtlExpiresAt: retryAt,
+            dnsConflictWarning: warnMsg,
+            updatedAt: opts.nowMs,
+          })
+          .where(eq(nodes.id, node.id));
+        updatedNodeCount += 1;
+        updatedNodesById.set(node.id, {
+          ...node,
+          dnsCheckedAt: opts.nowMs,
+          dnsTtlExpiresAt: retryAt,
+          dnsConflictWarning: warnMsg,
+          updatedAt: opts.nowMs,
+        });
+        continue;
+      }
+
+      const resolved = resolveNodeIpProtocolFromDoh(
+        {
+          host: node.host,
+          name: node.name,
+          tags: parseStringArrayJson(node.tagsJson),
+          ipVersionOverride: parseNodeOverrideSafe(node.ipVersionOverride),
+        },
+        doh,
+        opts.nowMs,
+        opts.defaultTtlSec,
+      );
+
+      const nextV4 = JSON.stringify(resolved.ipv4Addresses);
+      const nextV6 = JSON.stringify(resolved.ipv6Addresses);
+      const changed =
+        node.detectedIpProtocol !== resolved.detectedIpProtocol ||
+        node.ipProtocolSource !== resolved.ipProtocolSource ||
+        node.dnsResolvedIpv4Json !== nextV4 ||
+        node.dnsResolvedIpv6Json !== nextV6 ||
+        node.dnsConflictWarning !== resolved.conflictWarning;
+      const expiredOrForced =
+        opts.force === true ||
+        opts.staleBeforeMs !== undefined ||
+        node.dnsCheckedAt === null ||
+        node.dnsTtlExpiresAt === null ||
+        node.dnsTtlExpiresAt <= opts.nowMs;
+
+      if (changed || expiredOrForced) {
+        await db
+          .update(nodes)
+          .set({
+            detectedIpProtocol: resolved.detectedIpProtocol,
+            ipProtocolSource: resolved.ipProtocolSource,
+            dnsResolvedIpv4Json: nextV4,
+            dnsResolvedIpv6Json: nextV6,
+            dnsCheckedAt: resolved.checkedAt,
+            dnsTtlExpiresAt: resolved.ttlExpiresAt,
+            dnsConflictWarning: resolved.conflictWarning,
+            updatedAt: opts.nowMs,
+          })
+          .where(eq(nodes.id, node.id));
+
+        updatedNodeCount += 1;
+        updatedNodesById.set(node.id, {
+          ...node,
+          detectedIpProtocol: resolved.detectedIpProtocol,
+          ipProtocolSource: resolved.ipProtocolSource,
+          dnsResolvedIpv4Json: nextV4,
+          dnsResolvedIpv6Json: nextV6,
+          dnsCheckedAt: resolved.checkedAt,
+          dnsTtlExpiresAt: resolved.ttlExpiresAt,
+          dnsConflictWarning: resolved.conflictWarning,
+          updatedAt: opts.nowMs,
+        });
+      }
+    }
+  });
+
+  return { refreshedHostCount, updatedNodeCount, updatedNodesById, skippedDueToBudget };
+}
+
+export async function enqueueDnsRefreshChunks(
+  queue: Queue,
+  targetNodes: ReadonlyArray<{ id: string; host: string }>,
+  opts?: { force?: boolean },
+): Promise<number> {
+  const uniqueDomainHosts: string[] = [];
+  const seenHosts = new Set<string>();
+  const nodeIdsByHost = new Map<string, string[]>();
+
+  for (const n of targetNodes) {
+    const norm = normalizeHost(n.host);
+    if (!norm || isValidIpv4(norm) || isValidIpv6(norm)) {
+      continue;
+    }
+    if (!seenHosts.has(norm)) {
+      seenHosts.add(norm);
+      uniqueDomainHosts.push(norm);
+    }
+    const ids = nodeIdsByHost.get(norm) ?? [];
+    ids.push(n.id);
+    nodeIdsByHost.set(norm, ids);
+  }
+
+  if (uniqueDomainHosts.length === 0) {
+    return 0;
+  }
+
+  const hostChunks = chunkArray(uniqueDomainHosts, MAX_DNS_REFRESH_HOSTS_PER_CHUNK);
+  const payloads: QueueDnsRefreshPayload[] = hostChunks.map((hostChunk) => ({
+    type: 'queue_dns_refresh',
+    nodeIds: hostChunk.flatMap((h) => nodeIdsByHost.get(h) ?? []),
+    hosts: hostChunk,
+    ...(opts?.force ? { force: true } : {}),
+  }));
+
+  let sentCount = 0;
+  if (typeof queue.sendBatch === 'function') {
+    for (const msgChunk of chunkArray(payloads, 100)) {
+      await queue.sendBatch(msgChunk.map((body) => ({ body })));
+      sentCount += msgChunk.length;
+    }
+  } else {
+    for (const payload of payloads) {
+      await queue.send(payload);
+      sentCount += 1;
+    }
+  }
+  return sentCount;
+}
+
+export async function handleDnsRefresh(
+  env: Cloudflare.Env,
+  payload: QueueDnsRefreshPayload,
+  opts?: EngineExecutionOptions,
+): Promise<RefreshNodesDohResult> {
+  const db = createDb(env.DB);
+  const logger = opts?.logger ?? defaultLogger;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const runtime = await loadRuntimeSettings(db);
+
+  const matchedById = new Map<string, typeof nodes.$inferSelect>();
+
+  if (payload.nodeIds && payload.nodeIds.length > 0) {
+    for (const chunk of chunkArray(payload.nodeIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db.select().from(nodes).where(inArray(nodes.id, chunk)).all();
+      for (const r of rows) {
+        matchedById.set(r.id, r);
+      }
+    }
+  }
+
+  if (payload.hosts && payload.hosts.length > 0) {
+    const normHosts = [...new Set(payload.hosts.map((h) => normalizeHost(h)).filter(Boolean))];
+    for (const chunk of chunkArray(normHosts, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select()
+        .from(nodes)
+        .where(and(eq(nodes.sourceStatus, 'active'), inArray(nodes.host, chunk)))
+        .all();
+      for (const r of rows) {
+        matchedById.set(r.id, r);
+      }
+    }
+  }
+
+  const budget = new SubrequestBudget(MAX_DNS_REFRESH_SUBREQUESTS_PER_CHUNK);
+  return await refreshNodesDoh(db, [...matchedById.values()], {
+    budget,
+    maxUniqueHosts: MAX_DNS_REFRESH_HOSTS_PER_CHUNK,
+    endpoints: runtime.dohEndpoints,
+    defaultTtlSec: runtime.dnsCacheDefaultTtlSec,
+    nowMs,
+    force: payload.force === true,
+    fetchImpl: opts?.dohFetch ?? opts?.fetchImpl,
+    logger,
+  });
 }
 
 export interface TargetSpec {
@@ -787,7 +1934,36 @@ export async function estimateQueueMessageSubrequests(
   nowMs: number,
 ): Promise<number> {
   if (payload.type === 'queue_finalize_batch') {
+    const batch = await db
+      .select({
+        id: checkBatches.id,
+        status: checkBatches.status,
+        currentStage: checkBatches.currentStage,
+        deadlineAt: checkBatches.deadlineAt,
+        snapshotJson: checkBatches.snapshotJson,
+      })
+      .from(checkBatches)
+      .where(eq(checkBatches.id, payload.batchId))
+      .get();
+    if (!batch || isTerminalBatchStatus(batch.status) || nowMs >= batch.deadlineAt) {
+      return 0;
+    }
+    if (batch.currentStage === 'primary') {
+      const snapshot = parseBatchSnapshot(batch.snapshotJson);
+      if (snapshot.checkStrategy === 'quota_saver' && snapshot.stagesConfig.review.length > 0) {
+        return REVIEW_DOH_MAX_HOSTS * 2;
+      }
+    }
     return 0;
+  }
+  if (payload.type === 'queue_dns_refresh') {
+    const hostCount =
+      payload.hosts && payload.hosts.length > 0
+        ? new Set(payload.hosts.map((h) => normalizeHost(h)).filter(Boolean)).size
+        : payload.nodeIds && payload.nodeIds.length > 0
+          ? Math.min(MAX_DNS_REFRESH_HOSTS_PER_CHUNK, new Set(payload.nodeIds).size)
+          : 0;
+    return Math.min(MAX_DNS_REFRESH_SUBREQUESTS_PER_CHUNK, hostCount * 2);
   }
   if (payload.type === 'queue_notify') {
     const batch = await db
@@ -1131,6 +2307,7 @@ function buildObservationInsertStatements(
   if (observations.length === 0) {
     return [];
   }
+  const fallbackIpVersion: 4 | 6 = task.targetIpVersion === 6 ? 6 : 4;
   const rows: Array<typeof probeObservations.$inferInsert> = observations.map((obs) => ({
     id: `obs_${crypto.randomUUID()}`,
     batchId: task.batchId,
@@ -1142,7 +2319,7 @@ function buildObservationInsertStatements(
     probeCode: obs.probeCode,
     probeGroup: obs.probeGroup,
     probeLabel: obs.probeLabel ?? null,
-    ipVersion: obs.ipVersion ?? null,
+    ipVersion: obs.ipVersion === 4 || obs.ipVersion === 6 ? obs.ipVersion : fallbackIpVersion,
     resolvedIp: obs.resolvedIp ?? null,
     connectedIpKnown: obs.connectedIpKnown === false ? 0 : 1,
     success: obs.success ? 1 : 0,
@@ -1612,6 +2789,7 @@ export async function handleSubmitChunk(
       }
 
       const probeSelection = parseProbeSelectionSafe(task.probeSelectionJson);
+      const targetIpVersion: 4 | 6 = task.targetIpVersion === 6 ? 6 : 4;
 
       const submitReq: SubmitCheckRequest = {
         idempotencyKey: task.idempotencyKey,
@@ -1619,7 +2797,8 @@ export async function handleSubmitChunk(
         targetHost: task.targetHost,
         targetPort: task.targetPort ?? undefined,
         targetSni: task.targetSni ?? undefined,
-        ipVersion: probeSelection.ipVersion,
+        ipVersion: targetIpVersion,
+        resolvedTargetIp: task.resolvedTargetIp ?? null,
         probeSelection,
         timeoutMs: DEFAULT_SUBMIT_TIMEOUT_MS,
       };
@@ -1773,7 +2952,7 @@ export async function handleSubmitChunk(
             .where(eq(checkTasks.id, task.id));
           continue;
         }
-        const groupKey = `${task.providerAccountId}\u0000${task.checkType}\u0000${task.probeSelectionJson}`;
+        const groupKey = `${task.providerAccountId}\u0000${task.checkType}\u0000${task.targetIpVersion === 6 ? 6 : 4}\u0000${task.probeSelectionJson}`;
         const list = groupedSelfHosted.get(groupKey) ?? [];
         list.push(task);
         groupedSelfHosted.set(groupKey, list);
@@ -1858,13 +3037,15 @@ export async function handleSubmitChunk(
 
         const submitReqs: SubmitCheckRequest[] = taskSlice.map((t) => {
           const probeSelection = parseProbeSelectionSafe(t.probeSelectionJson);
+          const targetIpVersion: 4 | 6 = t.targetIpVersion === 6 ? 6 : 4;
           return {
             idempotencyKey: t.idempotencyKey,
             checkType: t.checkType as CheckType,
             targetHost: t.targetHost,
             targetPort: t.targetPort ?? undefined,
             targetSni: t.targetSni ?? undefined,
-            ipVersion: probeSelection.ipVersion,
+            ipVersion: targetIpVersion,
+            resolvedTargetIp: t.resolvedTargetIp ?? null,
             probeSelection,
             timeoutMs: DEFAULT_SUBMIT_TIMEOUT_MS,
           };
@@ -2581,13 +3762,21 @@ async function buildControlTasksForFailedGroups(
   db: AppDb,
   batch: CheckBatchRow,
   snapshot: BatchSnapshot,
-  failedPairs: ReadonlyArray<{ providerAccountId: string; probeGroup: ProbeGroup }>,
+  failedPairs: ReadonlyArray<{
+    providerAccountId: string;
+    probeGroup: ProbeGroup;
+    ipFamily: 4 | 6;
+  }>,
   existingControlKeys: ReadonlySet<string>,
+  ipv6FallbackProviderIds: readonly string[],
   nowMs: number,
 ): Promise<{ tasks: CheckTaskInsert[]; chunkables: ChunkableTask[] }> {
-  const uniquePairs = new Map<string, { providerAccountId: string; probeGroup: ProbeGroup }>();
+  const uniquePairs = new Map<
+    string,
+    { providerAccountId: string; probeGroup: ProbeGroup; ipFamily: 4 | 6 }
+  >();
   for (const pair of failedPairs) {
-    const key = `${pair.providerAccountId}:${pair.probeGroup}`;
+    const key = `${pair.providerAccountId}:${pair.probeGroup}:v${pair.ipFamily}`;
     if (!existingControlKeys.has(key) && !uniquePairs.has(key)) {
       uniquePairs.set(key, pair);
     }
@@ -2595,6 +3784,16 @@ async function buildControlTasksForFailedGroups(
 
   if (uniquePairs.size === 0) {
     return { tasks: [], chunkables: [] };
+  }
+
+  const v4Pairs: Array<{ providerAccountId: string; probeGroup: ProbeGroup }> = [];
+  const v6Pairs: Array<{ providerAccountId: string; probeGroup: ProbeGroup }> = [];
+  for (const pair of uniquePairs.values()) {
+    if (pair.ipFamily === 6) {
+      v6Pairs.push({ providerAccountId: pair.providerAccountId, probeGroup: pair.probeGroup });
+    } else {
+      v4Pairs.push({ providerAccountId: pair.providerAccountId, probeGroup: pair.probeGroup });
+    }
   }
 
   const providerIds = [...new Set([...uniquePairs.values()].map((p) => p.providerAccountId))];
@@ -2608,24 +3807,26 @@ async function buildControlTasksForFailedGroups(
   }
 
   // For bt_probe accounts with explicit account-level selectedNodeIds, resolve 1 matching
-  // selected node ID per failed probeGroup from probe_catalog_cache so control checks do
+  // selected node ID per failed probeGroup from probe_catalog_cache so IPv4 control checks do
   // not re-run the entire selectedNodeIds list once per ISP (burning 3x-6x credits).
   const btSelectedIdsByAccount = new Map<string, string[]>();
-  for (const pid of allowedProviderIds) {
-    const account = accountsMap.get(pid);
-    if (!account || account.providerType !== 'bt_probe') {
-      continue;
-    }
-    try {
-      const parsedCfg = JSON.parse(account.configJson);
-      if (isPlainObject(parsedCfg)) {
-        const ids = extractBtProbeDefaultNodeIds(parsedCfg);
-        if (ids.length > 0) {
-          btSelectedIdsByAccount.set(pid, ids);
-        }
+  if (v4Pairs.length > 0) {
+    for (const pid of allowedProviderIds) {
+      const account = accountsMap.get(pid);
+      if (!account || account.providerType !== 'bt_probe') {
+        continue;
       }
-    } catch {
-      // Ignore malformed configJson; adapter resolution handles it cleanly.
+      try {
+        const parsedCfg = JSON.parse(account.configJson);
+        if (isPlainObject(parsedCfg)) {
+          const ids = extractBtProbeDefaultNodeIds(parsedCfg);
+          if (ids.length > 0) {
+            btSelectedIdsByAccount.set(pid, ids);
+          }
+        }
+      } catch {
+        // Ignore malformed configJson; adapter resolution handles it cleanly.
+      }
     }
   }
 
@@ -2682,7 +3883,7 @@ async function buildControlTasksForFailedGroups(
     { providerAccountId: string; zone: 'domestic' | 'overseas'; groups: ProbeGroup[] }
   >();
 
-  for (const { providerAccountId, probeGroup } of uniquePairs.values()) {
+  for (const { providerAccountId, probeGroup } of v4Pairs) {
     if (!allowedProviderIds.has(providerAccountId)) {
       continue;
     }
@@ -2731,9 +3932,10 @@ async function buildControlTasksForFailedGroups(
           limitPerGroup: 1,
         };
     const idempotencyKey = await sha256Hex(
-      `${batch.id}|${providerAccountId}|${targetKey}|tcping|control`,
+      `${batch.id}|${providerAccountId}|${targetKey}|tcping|control|4`,
     );
     const taskId = `task_${crypto.randomUUID()}`;
+    const normControlHost = normalizeHost(target.host);
 
     tasks.push({
       id: taskId,
@@ -2745,6 +3947,8 @@ async function buildControlTasksForFailedGroups(
       targetHost: target.host,
       targetPort: target.port,
       targetSni: null,
+      targetIpVersion: 4,
+      resolvedTargetIp: isValidIpv4(normControlHost) ? normControlHost : null,
       probeSelectionJson: JSON.stringify(probeSelection),
       idempotencyKey,
       stage: 'pending_submit',
@@ -2774,9 +3978,10 @@ async function buildControlTasksForFailedGroups(
       limitPerGroup: 1,
     };
     const idempotencyKey = await sha256Hex(
-      `${batch.id}|${providerAccountId}|${targetKey}|tcping|control`,
+      `${batch.id}|${providerAccountId}|${targetKey}|tcping|control|4`,
     );
     const taskId = `task_${crypto.randomUUID()}`;
+    const normControlHost = normalizeHost(target.host);
 
     tasks.push({
       id: taskId,
@@ -2788,6 +3993,8 @@ async function buildControlTasksForFailedGroups(
       targetHost: target.host,
       targetPort: target.port,
       targetSni: null,
+      targetIpVersion: 4,
+      resolvedTargetIp: isValidIpv4(normControlHost) ? normControlHost : null,
       probeSelectionJson: JSON.stringify(probeSelection),
       idempotencyKey,
       stage: 'pending_submit',
@@ -2800,6 +4007,1816 @@ async function buildControlTasksForFailedGroups(
     });
   }
 
+  // IPv6 control targets (Spec §6.2.5): domesticV6 / overseasV6 + per-group IPv6 fallback routing
+  if (v6Pairs.length > 0) {
+    const v6PrimaryIds = [...new Set(v6Pairs.map((p) => p.providerAccountId))];
+    const ipv6Ctx = await loadIpv6RoutingContext(
+      db,
+      v6PrimaryIds,
+      ipv6FallbackProviderIds,
+      nowMs,
+      allowedProviderIds,
+    );
+
+    // Precompute single IPv6 probe node per (bt_probe account, probeGroup) to avoid multi-node credit burn
+    const btV6ControlNodeByAccountGroup = new Map<string, string>();
+    for (const [accId, rawAcc] of ipv6Ctx.rawAccountsById.entries()) {
+      if (rawAcc.providerType !== 'bt_probe') {
+        continue;
+      }
+      let cfg: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(rawAcc.configJson);
+        if (isPlainObject(parsed)) {
+          cfg = parsed;
+        }
+      } catch {
+        cfg = {};
+      }
+      const explicitV6Set = new Set(extractProviderIpv6SupportedProbeCodes(cfg, 'bt_probe'));
+      const catalogEntries = ipv6Ctx.probeCatalogByAccount.get(accId) ?? [];
+      for (const entry of catalogEntries) {
+        if (entry.online === false || entry.online === 0) {
+          continue;
+        }
+        const normCode = entry.probeCode.trim().toLowerCase().startsWith('bt:')
+          ? entry.probeCode.trim().slice(3).trim()
+          : entry.probeCode.trim();
+        if (!normCode) continue;
+        const isV6Capable =
+          entry.supportsIpv6 === true ||
+          entry.supportsIpv6 === 1 ||
+          explicitV6Set.has(normCode);
+        if (!isV6Capable) continue;
+        const k = `${accId}:${entry.probeGroup}`;
+        if (!btV6ControlNodeByAccountGroup.has(k)) {
+          btV6ControlNodeByAccountGroup.set(k, normCode);
+        }
+      }
+    }
+
+    const createdV6ControlKeys = new Set<string>();
+    for (const { providerAccountId, probeGroup } of v6Pairs) {
+      const zone: 'domestic' | 'overseas' = isDomesticProbeGroup(probeGroup)
+        ? 'domestic'
+        : 'overseas';
+      const targetList =
+        zone === 'domestic'
+          ? snapshot.controlTargets.domesticV6
+          : snapshot.controlTargets.overseasV6;
+      const target =
+        targetList[0] ??
+        (zone === 'domestic'
+          ? DEFAULT_CONTROL_TARGETS.domesticV6[0]!
+          : DEFAULT_CONTROL_TARGETS.overseasV6[0]!);
+      const normControlHost = normalizeHost(target.host);
+      const resolvedTargetIp = isValidIpv6(normControlHost) ? normControlHost : null;
+
+      const routedList = routeTaskForIpVersion(
+        {
+          providerAccountId,
+          checkType: 'tcping',
+          targetHost: target.host,
+          targetPort: target.port,
+          targetSni: null,
+          targetIpVersion: 6,
+          resolvedTargetIp,
+          probeSelection: {
+            groups: [probeGroup],
+            limitPerGroup: 1,
+            ipVersion: 6,
+          },
+        },
+        ipv6Ctx.accountsById.get(providerAccountId),
+        [],
+        ipv6Ctx.probeCatalogByAccount,
+        ipv6Ctx.selfHostedAgentsByAccount,
+        nowMs,
+      );
+
+      for (const routed of routedList) {
+        const routedKey = `${routed.providerAccountId}:${probeGroup}:v6`;
+        if (existingControlKeys.has(routedKey) || createdV6ControlKeys.has(routedKey)) {
+          continue;
+        }
+        createdV6ControlKeys.add(routedKey);
+
+        const routedAccount = ipv6Ctx.rawAccountsById.get(routed.providerAccountId);
+        if (!routedAccount) {
+          continue;
+        }
+
+        const matchedBtV6NodeId =
+          routedAccount.providerType === 'bt_probe'
+            ? btV6ControlNodeByAccountGroup.get(`${routed.providerAccountId}:${probeGroup}`)
+            : undefined;
+        const probeSelection: ProbeSelection = matchedBtV6NodeId
+          ? {
+              groups: [probeGroup],
+              probeCodes: [matchedBtV6NodeId],
+              limitPerGroup: 1,
+              ipVersion: 6,
+            }
+          : {
+              groups: [probeGroup],
+              limitPerGroup: 1,
+              ipVersion: 6,
+            };
+
+        const targetKey = `control:${zone}:v6:${probeGroup}:${target.host.toLowerCase()}:${target.port}`;
+        const idempotencyKey = await sha256Hex(
+          `${batch.id}|${routed.providerAccountId}|${targetKey}|tcping|control|6`,
+        );
+        const taskId = `task_${crypto.randomUUID()}`;
+
+        tasks.push({
+          id: taskId,
+          batchId: batch.id,
+          providerAccountId: routed.providerAccountId,
+          targetKey,
+          checkType: 'tcping',
+          phase: 'control',
+          targetHost: target.host,
+          targetPort: target.port,
+          targetSni: null,
+          targetIpVersion: 6,
+          resolvedTargetIp,
+          probeSelectionJson: JSON.stringify(probeSelection),
+          idempotencyKey,
+          stage: 'pending_submit',
+          deadlineAt: batch.deadlineAt,
+          updatedAt: nowMs,
+        });
+        chunkables.push({
+          id: taskId,
+          estimatedSubrequests: estimateTaskSubrequests(routedAccount.providerType, probeSelection),
+        });
+      }
+    }
+  }
+
+  return { tasks, chunkables };
+}
+
+function auxObservationMatchesNode(
+  obs: typeof probeObservations.$inferSelect,
+  node: BatchNodeSnapshot,
+): boolean {
+  return obs.checkType === 'tcping' && obs.targetKey.startsWith(`aux:${node.endpointKey}|p:`);
+}
+
+function toVerdictObservationInput(
+  obs: typeof probeObservations.$inferSelect,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+): VerdictObservationInput {
+  const parentTask = taskById.get(obs.taskId);
+  const ipVersion: 4 | 6 | null =
+    obs.ipVersion === 4 || obs.ipVersion === 6
+      ? obs.ipVersion
+      : parentTask?.targetIpVersion === 6
+        ? 6
+        : parentTask?.targetIpVersion === 4
+          ? 4
+          : null;
+  return {
+    probeCode: obs.probeCode,
+    probeGroup: (ProbeGroupSchema.safeParse(obs.probeGroup).success
+      ? obs.probeGroup
+      : 'other') as ProbeGroup,
+    probeLabel: obs.probeLabel,
+    ipVersion,
+    resolvedIp: obs.resolvedIp,
+    connectedIpKnown: obs.connectedIpKnown !== 0,
+    success: obs.success === 1,
+    lossPct: obs.lossPct,
+    rttMinMs: obs.rttMinMs,
+    rttAvgMs: obs.rttAvgMs,
+    rttMaxMs: obs.rttMaxMs,
+    tlsCertSubject: obs.tlsCertSubject,
+    errorClass: (obs.errorClass ?? 'none') as ObservationErrorClass,
+    errorDetail: obs.errorDetail,
+    observedAt: obs.observedAt,
+    checkType: (CheckTypeSchema.safeParse(obs.checkType).success
+      ? obs.checkType
+      : 'tcping') as CheckType,
+    providerAccountId: obs.providerAccountId,
+    targetKey: obs.targetKey,
+    targetPort: parentTask?.targetPort ?? null,
+    phase: parentTask?.phase ?? null,
+  };
+}
+
+function computeControlHealthByGroup(
+  controlTasks: ReadonlyArray<CheckTaskRow>,
+  controlObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+): ControlHealthMap {
+  // Compute controlHealthByGroup from phase = 'control' observations using IP-family-qualified keys
+  // (`${provider}:${group}:v4` / `:v6`) plus legacy unversioned keys for backwards compatibility.
+  const controlObsByFamilyKey = new Map<string, Array<typeof probeObservations.$inferSelect>>();
+  const legacyControlObsByKey = new Map<
+    string,
+    {
+      v4: Array<typeof probeObservations.$inferSelect>;
+      v6: Array<typeof probeObservations.$inferSelect>;
+    }
+  >();
+
+  for (const obs of controlObs) {
+    const parentTask = taskById.get(obs.taskId);
+    const ipFamily: 4 | 6 =
+      obs.ipVersion === 6 || (obs.ipVersion === null && parentTask?.targetIpVersion === 6)
+        ? 6
+        : 4;
+    const familyKey = `${obs.providerAccountId}:${obs.probeGroup}:v${ipFamily}`;
+    const list = controlObsByFamilyKey.get(familyKey) ?? [];
+    list.push(obs);
+    controlObsByFamilyKey.set(familyKey, list);
+
+    const legacyKey = `${obs.providerAccountId}:${obs.probeGroup}`;
+    let legacyBucket = legacyControlObsByKey.get(legacyKey);
+    if (!legacyBucket) {
+      legacyBucket = { v4: [], v6: [] };
+      legacyControlObsByKey.set(legacyKey, legacyBucket);
+    }
+    if (ipFamily === 6) {
+      legacyBucket.v6.push(obs);
+    } else {
+      legacyBucket.v4.push(obs);
+    }
+  }
+
+  const controlHealthRecord: Record<string, boolean> = {};
+  for (const [key, list] of controlObsByFamilyKey.entries()) {
+    controlHealthRecord[key] = list.some((o) => o.success === 1 && o.errorClass !== 'probe_error');
+  }
+  for (const [legacyKey, bucket] of legacyControlObsByKey.entries()) {
+    const preferredList = bucket.v4.length > 0 ? bucket.v4 : bucket.v6;
+    controlHealthRecord[legacyKey] = preferredList.some(
+      (o) => o.success === 1 && o.errorClass !== 'probe_error',
+    );
+  }
+  for (const ct of controlTasks) {
+    if (ct.errorCode === 'PROBE_UNAVAILABLE') {
+      const ipFamily: 4 | 6 = ct.targetIpVersion === 6 ? 6 : 4;
+      const sel = parseProbeSelectionSafe(ct.probeSelectionJson);
+      for (const g of sel.groups ?? []) {
+        const familyKey = `${ct.providerAccountId}:${g}:v${ipFamily}`;
+        if (!Object.prototype.hasOwnProperty.call(controlHealthRecord, familyKey)) {
+          controlHealthRecord[familyKey] = false;
+        }
+        const legacyKey = `${ct.providerAccountId}:${g}`;
+        if (!Object.prototype.hasOwnProperty.call(controlHealthRecord, legacyKey)) {
+          controlHealthRecord[legacyKey] = false;
+        }
+      }
+    }
+  }
+  return controlHealthRecord;
+}
+
+function isControlFailedForObs(
+  controlHealthByGroup: ControlHealthMap,
+  providerAccountId: string,
+  probeGroup: string,
+  ipFamily: 4 | 6,
+): boolean {
+  const legacyKey = `${providerAccountId}:${probeGroup}`;
+  const familyKey = `${legacyKey}:v${ipFamily}`;
+  if (Object.prototype.hasOwnProperty.call(controlHealthByGroup, familyKey)) {
+    return controlHealthByGroup[familyKey] === false;
+  }
+  const oppositeKey = `${legacyKey}:v${ipFamily === 4 ? 6 : 4}`;
+  if (Object.prototype.hasOwnProperty.call(controlHealthByGroup, oppositeKey)) {
+    return false;
+  }
+  return controlHealthByGroup[legacyKey] === false;
+}
+
+function resolveNodeExpectedIpFamilies(
+  node: BatchNodeSnapshot,
+  nodeTasks: ReadonlyArray<CheckTaskRow>,
+  snapshot: BatchSnapshot,
+  effectiveDualStackPolicy: DualStackPolicy,
+): Array<4 | 6> | undefined {
+  const families = new Set<4 | 6>();
+  for (const t of nodeTasks) {
+    if (t.checkType === 'tcping' && (t.phase === 'primary' || t.phase === 'review')) {
+      families.add(t.targetIpVersion === 6 ? 6 : 4);
+    }
+  }
+
+  if (node.detectedIpProtocol !== undefined || node.ipVersionOverride !== undefined) {
+    const nodeVersions = resolveNodeEffectiveIpVersionsForBatch(node, effectiveDualStackPolicy);
+    const activeEntries =
+      snapshot.checkStrategy === 'full' || nodeTasks.some((t) => t.phase === 'review')
+        ? [...snapshot.stagesConfig.primary, ...snapshot.stagesConfig.review]
+        : [...snapshot.stagesConfig.primary];
+    const tcpEntries = activeEntries.filter((e) => e.checkTypes.includes('tcping'));
+    if (tcpEntries.length > 0) {
+      for (const entry of tcpEntries) {
+        for (const v of intersectIpVersions(nodeVersions, entry.probeSelection.ipVersion)) {
+          families.add(v);
+        }
+      }
+    } else if (families.size === 0) {
+      for (const v of nodeVersions) {
+        families.add(v);
+      }
+    }
+  }
+
+  if (families.size === 0) {
+    return undefined;
+  }
+  const out: Array<4 | 6> = [];
+  if (families.has(4)) out.push(4);
+  if (families.has(6)) out.push(6);
+  return out;
+}
+
+function isBtDomesticNodeId(code: string): boolean {
+  const norm = normalizeCodeForProvider('bt_probe', code);
+  return /^[1-9]\d*$/.test(norm);
+}
+
+function isBtOverseasNodeId(code: string): boolean {
+  const norm = normalizeCodeForProvider('bt_probe', code);
+  return /^-[1-9]\d*$/.test(norm);
+}
+
+function isBtValidQueryNodeId(code: string): boolean {
+  const norm = normalizeCodeForProvider('bt_probe', code);
+  return /^-?[1-9]\d*$/.test(norm);
+}
+
+interface MainlandProbeLookupContext {
+  accountsById: Map<string, ProviderAccountRow>;
+  probeCatalogByAccount: Map<string, RoutingProbeCatalogEntry[]>;
+  selfHostedAgentsByAccount: Map<string, RoutingSelfHostedAgent[]>;
+}
+
+async function loadMainlandProbeLookupContext(
+  db: AppDb,
+  snapshot: BatchSnapshot,
+  allTasks: ReadonlyArray<CheckTaskRow>,
+): Promise<MainlandProbeLookupContext> {
+  const accountIdSet = new Set<string>();
+  const stageEntries = [...snapshot.stagesConfig.primary, ...snapshot.stagesConfig.review];
+  let anyUsesProbeCodes = false;
+
+  for (const entry of stageEntries) {
+    if (!entry.checkTypes.includes('tcping')) continue;
+    accountIdSet.add(entry.providerAccountId);
+    if (entry.probeSelection.probeCodes && entry.probeSelection.probeCodes.length > 0) {
+      anyUsesProbeCodes = true;
+    }
+  }
+  for (const t of allTasks) {
+    if (t.checkType !== 'tcping' || (t.phase !== 'primary' && t.phase !== 'review')) continue;
+    accountIdSet.add(t.providerAccountId);
+    const sel = parseProbeSelectionSafe(t.probeSelectionJson);
+    if (sel.probeCodes && sel.probeCodes.length > 0) {
+      anyUsesProbeCodes = true;
+    }
+  }
+
+  const accountIds = [...accountIdSet];
+  const accountsById =
+    accountIds.length > 0 ? await loadProviderAccountsMap(db, accountIds) : new Map();
+  const probeCatalogByAccount = new Map<string, RoutingProbeCatalogEntry[]>();
+  const selfHostedAgentsByAccount = new Map<string, RoutingSelfHostedAgent[]>();
+
+  const selfHostedIds: string[] = [];
+  const catalogIds: string[] = [];
+  for (const [id, acc] of accountsById.entries()) {
+    if (acc.providerType === 'self_hosted') {
+      selfHostedIds.push(id);
+    } else if (acc.providerType === 'bt_probe' || acc.providerType === 'tcptest') {
+      catalogIds.push(id);
+    }
+  }
+
+  if (selfHostedIds.length > 0) {
+    for (const chunk of chunkArray(selfHostedIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select({
+          id: selfHostedAgents.id,
+          providerAccountId: selfHostedAgents.providerAccountId,
+          probeGroup: selfHostedAgents.probeGroup,
+          supportsIpv6: selfHostedAgents.supportsIpv6,
+          supportsIcmp: selfHostedAgents.supportsIcmp,
+          supportsCustomSniTls: selfHostedAgents.supportsCustomSniTls,
+          enabled: selfHostedAgents.enabled,
+          online: selfHostedAgents.online,
+        })
+        .from(selfHostedAgents)
+        .where(inArray(selfHostedAgents.providerAccountId, chunk))
+        .all();
+      for (const row of rows) {
+        const parsedGroup = ProbeGroupSchema.safeParse(row.probeGroup);
+        if (!parsedGroup.success) continue;
+        const list = selfHostedAgentsByAccount.get(row.providerAccountId) ?? [];
+        list.push({
+          id: row.id,
+          probeGroup: parsedGroup.data,
+          supportsIpv6: row.supportsIpv6,
+          supportsIcmp: row.supportsIcmp,
+          supportsCustomSniTls: row.supportsCustomSniTls,
+          enabled: row.enabled,
+          online: row.online,
+        });
+        selfHostedAgentsByAccount.set(row.providerAccountId, list);
+      }
+    }
+  }
+
+  if (catalogIds.length > 0 && (anyUsesProbeCodes || stageEntries.some((e) => !e.probeSelection.groups?.length))) {
+    for (const chunk of chunkArray(catalogIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select({
+          providerAccountId: probeCatalogCache.providerAccountId,
+          probeCode: probeCatalogCache.probeCode,
+          probeGroup: probeCatalogCache.probeGroup,
+          supportsIpv6: probeCatalogCache.supportsIpv6,
+          online: probeCatalogCache.online,
+        })
+        .from(probeCatalogCache)
+        .where(inArray(probeCatalogCache.providerAccountId, chunk))
+        .all();
+      for (const row of rows) {
+        const parsedGroup = ProbeGroupSchema.safeParse(row.probeGroup);
+        if (!parsedGroup.success) continue;
+        const list = probeCatalogByAccount.get(row.providerAccountId) ?? [];
+        list.push({
+          probeCode: row.probeCode,
+          probeGroup: parsedGroup.data,
+          supportsIpv6: row.supportsIpv6,
+          online: row.online,
+        });
+        probeCatalogByAccount.set(row.providerAccountId, list);
+      }
+    }
+  }
+
+  return { accountsById, probeCatalogByAccount, selfHostedAgentsByAccount };
+}
+
+function classifySelectionForMainlandProbes(
+  providerAccountId: string,
+  sel: ProbeSelection,
+  lookupCtx: MainlandProbeLookupContext,
+): 'yes' | 'no' | 'ambiguous' {
+  const groups = sel.groups ?? [];
+  const rawCodes = (sel.probeCodes ?? []).map((c) => c.trim()).filter((c) => c.length > 0);
+
+  if (groups.some(isDomesticProbeGroup)) {
+    return 'yes';
+  }
+
+  const acc = lookupCtx.accountsById.get(providerAccountId);
+  const pType = acc?.providerType ?? '';
+
+  if (rawCodes.length > 0) {
+    const codeToGroup = new Map<string, ProbeGroup>();
+    for (const entry of lookupCtx.probeCatalogByAccount.get(providerAccountId) ?? []) {
+      const raw = entry.probeCode.trim();
+      const norm = normalizeCodeForProvider(pType, raw);
+      if (raw) codeToGroup.set(raw, entry.probeGroup);
+      if (norm) codeToGroup.set(norm, entry.probeGroup);
+    }
+    for (const agent of lookupCtx.selfHostedAgentsByAccount.get(providerAccountId) ?? []) {
+      codeToGroup.set(agent.id, agent.probeGroup);
+    }
+
+    let allMappedNonDomestic = true;
+    for (const rawCode of rawCodes) {
+      const norm = normalizeCodeForProvider(pType, rawCode);
+      const mapped = codeToGroup.get(rawCode) ?? codeToGroup.get(norm);
+      if (mapped) {
+        if (isDomesticProbeGroup(mapped)) {
+          return 'yes';
+        }
+        continue;
+      }
+      if (pType === 'bt_probe') {
+        if (isBtDomesticNodeId(norm)) {
+          return 'yes';
+        }
+        if (isBtOverseasNodeId(norm)) {
+          continue;
+        }
+      }
+      allMappedNonDomestic = false;
+    }
+
+    if (allMappedNonDomestic) {
+      return 'no';
+    }
+    return 'ambiguous';
+  }
+
+  if (groups.length > 0) {
+    return 'no';
+  }
+
+  // Neither groups nor probeCodes specified: inspect provider defaults
+  if (pType === 'bt_probe' && acc) {
+    const selectedIds = extractBtProbeDefaultNodeIds(parseAccountConfigSafe(acc.configJson));
+    if (selectedIds.some(isBtDomesticNodeId)) {
+      return 'yes';
+    }
+    if (selectedIds.length > 0 && selectedIds.every(isBtOverseasNodeId)) {
+      return 'no';
+    }
+    const catalog = lookupCtx.probeCatalogByAccount.get(providerAccountId) ?? [];
+    if (catalog.length > 0) {
+      return catalog.some((c) => isDomesticProbeGroup(c.probeGroup)) ? 'yes' : 'no';
+    }
+    // bt_probe defaults to CN probes (['cn_ct']) when groups/selectedNodeIds are omitted
+    return 'yes';
+  }
+
+  if (pType === 'tcptest') {
+    const catalog = lookupCtx.probeCatalogByAccount.get(providerAccountId) ?? [];
+    if (catalog.length > 0) {
+      return catalog.some((c) => isDomesticProbeGroup(c.probeGroup)) ? 'yes' : 'no';
+    }
+    return 'yes';
+  }
+
+  if (pType === 'self_hosted') {
+    const agents = lookupCtx.selfHostedAgentsByAccount.get(providerAccountId) ?? [];
+    if (agents.length > 0) {
+      return agents.some((a) => isDomesticProbeGroup(a.probeGroup)) ? 'yes' : 'no';
+    }
+  }
+
+  return 'ambiguous';
+}
+
+function resolveNodeConfiguredMainlandProbes(
+  node: BatchNodeSnapshot,
+  nodeTasks: ReadonlyArray<CheckTaskRow>,
+  matchedObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  snapshot: BatchSnapshot,
+  effectiveDualStackPolicy: DualStackPolicy,
+  lookupCtx: MainlandProbeLookupContext,
+): boolean | undefined {
+  for (const o of matchedObs) {
+    if (o.checkType === 'tcping') {
+      const parsed = ProbeGroupSchema.safeParse(o.probeGroup);
+      if (parsed.success && isDomesticProbeGroup(parsed.data)) {
+        return true;
+      }
+    }
+  }
+
+  const nodeTcpTasks = nodeTasks.filter(
+    (t) => t.checkType === 'tcping' && (t.phase === 'primary' || t.phase === 'review'),
+  );
+  const reviewActiveForNode =
+    snapshot.checkStrategy === 'full' || nodeTasks.some((t) => t.phase === 'review');
+
+  const rawStageEntries = snapshot.enabledCheckTypes.includes('tcping')
+    ? (reviewActiveForNode
+        ? [...snapshot.stagesConfig.primary, ...snapshot.stagesConfig.review]
+        : [...snapshot.stagesConfig.primary]
+      ).filter((e) => e.checkTypes.includes('tcping'))
+    : [];
+
+  let activeStageEntries = rawStageEntries;
+  if (
+    rawStageEntries.length > 0 &&
+    (node.detectedIpProtocol !== undefined || node.ipVersionOverride !== undefined)
+  ) {
+    const nodeVersions = resolveNodeEffectiveIpVersionsForBatch(node, effectiveDualStackPolicy);
+    if (nodeVersions.length > 0) {
+      activeStageEntries = rawStageEntries.filter(
+        (e) => intersectIpVersions(nodeVersions, e.probeSelection.ipVersion).length > 0,
+      );
+    }
+  }
+
+  if (nodeTcpTasks.length === 0 && activeStageEntries.length === 0) {
+    return undefined;
+  }
+
+  let sawAmbiguous = false;
+
+  for (const entry of activeStageEntries) {
+    const cls = classifySelectionForMainlandProbes(
+      entry.providerAccountId,
+      entry.probeSelection,
+      lookupCtx,
+    );
+    if (cls === 'yes') {
+      return true;
+    }
+    if (cls === 'ambiguous') {
+      sawAmbiguous = true;
+    }
+  }
+
+  for (const t of nodeTcpTasks) {
+    const sel = parseProbeSelectionSafe(t.probeSelectionJson);
+    const cls = classifySelectionForMainlandProbes(t.providerAccountId, sel, lookupCtx);
+    if (cls === 'yes') {
+      return true;
+    }
+    if (cls === 'ambiguous') {
+      sawAmbiguous = true;
+    }
+  }
+
+  return sawAmbiguous ? undefined : false;
+}
+
+/**
+ * Same-IP pinning priority per (node, targetIpVersion) (Spec §5.4.2):
+ * 1) resolvedIp from a successful overseas TCPing observation in this batch
+ * 2) node DoH cache first IP for that family (or literal host IP)
+ * 3) node.host
+ */
+function resolvePinnedIpForBlockDiagnose(
+  node: BatchNodeSnapshot,
+  targetIpVersion: 4 | 6,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+): string {
+  for (const obs of nodeObs) {
+    if (
+      obs.checkType !== 'tcping' ||
+      obs.targetKey !== node.endpointKey ||
+      obs.probeGroup !== 'overseas' ||
+      obs.success !== 1 ||
+      obs.errorClass === 'probe_error' ||
+      !obs.resolvedIp
+    ) {
+      continue;
+    }
+    const parentTask = taskById.get(obs.taskId);
+    const obsFamily: 4 | 6 =
+      obs.ipVersion === 6 || (obs.ipVersion === null && parentTask?.targetIpVersion === 6)
+        ? 6
+        : 4;
+    if (obsFamily !== targetIpVersion) {
+      continue;
+    }
+    const normIp = normalizeHost(obs.resolvedIp);
+    if (targetIpVersion === 6 ? isValidIpv6(normIp) : isValidIpv4(normIp)) {
+      return normIp;
+    }
+  }
+
+  const cachedOrLiteral = resolveNodeTargetIpForVersion(node, targetIpVersion);
+  if (cachedOrLiteral) {
+    return cachedOrLiteral;
+  }
+
+  return node.host;
+}
+
+function getBatchIcmpStatsForNodeFamily(
+  node: BatchNodeSnapshot,
+  targetIpVersion: 4 | 6,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+  controlHealthByGroup: ControlHealthMap,
+): { cnTotal: number; cnSuccess: number; osTotal: number; osSuccess: number } {
+  const icmpTargetKey = node.host.toLowerCase();
+  let cnTotal = 0;
+  let cnSuccess = 0;
+  let osTotal = 0;
+  let osSuccess = 0;
+
+  for (const obs of nodeObs) {
+    if (
+      obs.checkType !== 'icmp_ping' ||
+      obs.targetKey !== icmpTargetKey ||
+      obs.errorClass === 'probe_error'
+    ) {
+      continue;
+    }
+    const parentTask = taskById.get(obs.taskId);
+    const obsFamily: 4 | 6 =
+      obs.ipVersion === 6 || (obs.ipVersion === null && parentTask?.targetIpVersion === 6)
+        ? 6
+        : 4;
+    if (obsFamily !== targetIpVersion) {
+      continue;
+    }
+    if (isControlFailedForObs(controlHealthByGroup, obs.providerAccountId, obs.probeGroup, obsFamily)) {
+      continue;
+    }
+    const parsedGroup = ProbeGroupSchema.safeParse(obs.probeGroup);
+    if (!parsedGroup.success) {
+      continue;
+    }
+    if (isDomesticProbeGroup(parsedGroup.data)) {
+      cnTotal += 1;
+      if (obs.success === 1) {
+        cnSuccess += 1;
+      }
+    } else if (parsedGroup.data === 'overseas') {
+      osTotal += 1;
+      if (obs.success === 1) {
+        osSuccess += 1;
+      }
+    }
+  }
+
+  return { cnTotal, cnSuccess, osTotal, osSuccess };
+}
+
+function getBatchAuxStatsForTargetKey(
+  targetKey: string,
+  targetIpVersion: 4 | 6,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+  controlHealthByGroup: ControlHealthMap,
+): { cnTotal: number; osTotal: number } {
+  let cnTotal = 0;
+  let osTotal = 0;
+
+  for (const obs of nodeObs) {
+    if (
+      obs.checkType !== 'tcping' ||
+      obs.targetKey !== targetKey ||
+      obs.errorClass === 'probe_error'
+    ) {
+      continue;
+    }
+    const parentTask = taskById.get(obs.taskId);
+    const obsFamily: 4 | 6 =
+      obs.ipVersion === 6 || (obs.ipVersion === null && parentTask?.targetIpVersion === 6)
+        ? 6
+        : 4;
+    if (obsFamily !== targetIpVersion) {
+      continue;
+    }
+    if (isControlFailedForObs(controlHealthByGroup, obs.providerAccountId, obs.probeGroup, obsFamily)) {
+      continue;
+    }
+    const parsedGroup = ProbeGroupSchema.safeParse(obs.probeGroup);
+    if (!parsedGroup.success) {
+      continue;
+    }
+    if (isDomesticProbeGroup(parsedGroup.data)) {
+      cnTotal += 1;
+    } else if (parsedGroup.data === 'overseas') {
+      osTotal += 1;
+    }
+  }
+
+  return { cnTotal, osTotal };
+}
+
+function getEligibleSelfHostedAgentsForGroup(
+  agents: ReadonlyArray<RoutingSelfHostedAgent>,
+  group: ProbeGroup,
+  checkType: 'icmp_ping' | 'tcping',
+  targetIpVersion: 4 | 6,
+): RoutingSelfHostedAgent[] {
+  return agents.filter((agent) => {
+    const isEnabled =
+      agent.enabled === undefined ? true : agent.enabled === true || agent.enabled === 1;
+    const isOnline = agent.online === true || agent.online === 1;
+    if (!isEnabled || !isOnline || agent.probeGroup !== group) {
+      return false;
+    }
+    if (checkType === 'icmp_ping' && !(agent.supportsIcmp === true || agent.supportsIcmp === 1)) {
+      return false;
+    }
+    if (targetIpVersion === 6 && !(agent.supportsIpv6 === true || agent.supportsIpv6 === 1)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function accountSupportsDiagnosticGroup(
+  accountId: string,
+  group: ProbeGroup,
+  checkType: 'icmp_ping' | 'tcping',
+  targetIpVersion: 4 | 6,
+  targetHost: string,
+  resolvedTargetIp: string,
+  routingCtx: Ipv6RoutingContext,
+  nowMs: number,
+): boolean {
+  const acc = routingCtx.accountsById.get(accountId);
+  const rawAcc = routingCtx.rawAccountsById.get(accountId);
+  if (!acc || !rawAcc || !isRoutingAccountAvailable(acc, nowMs)) {
+    return false;
+  }
+
+  const caps = parseAccountCapabilities(rawAcc);
+  if (checkType === 'icmp_ping' && !caps.supportsIcmpPing) {
+    return false;
+  }
+  if (checkType === 'tcping' && !caps.supportsTcpPing) {
+    return false;
+  }
+
+  if (rawAcc.providerType === 'self_hosted') {
+    const agents = routingCtx.selfHostedAgentsByAccount.get(accountId) ?? [];
+    return (
+      getEligibleSelfHostedAgentsForGroup(agents, group, checkType, targetIpVersion).length > 0
+    );
+  }
+
+  // For bt_probe with empty probe_catalog_cache and configured selectedNodeIds, enforce sign-based
+  // region matching (negative = overseas, positive = domestic CN) across both IPv4 & IPv6 so a
+  // CN-only bt_probe account is never picked as an overseas fallback (or vice versa).
+  if (rawAcc.providerType === 'bt_probe') {
+    const catalog = routingCtx.probeCatalogByAccount.get(accountId) ?? [];
+    if (catalog.length === 0) {
+      const selectedIds = extractBtProbeDefaultNodeIds(parseAccountConfigSafe(rawAcc.configJson));
+      if (selectedIds.length > 0) {
+        if (group === 'overseas' && !selectedIds.some(isBtOverseasNodeId)) {
+          return false;
+        }
+        if (isDomesticProbeGroup(group) && !selectedIds.some(isBtDomesticNodeId)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (targetIpVersion === 6) {
+    const routed = routeTaskForIpVersion(
+      {
+        providerAccountId: accountId,
+        checkType,
+        targetHost,
+        targetPort: null,
+        targetSni: null,
+        targetIpVersion: 6,
+        resolvedTargetIp,
+        probeSelection: { groups: [group], limitPerGroup: 1, ipVersion: 6 },
+      },
+      acc,
+      [],
+      routingCtx.probeCatalogByAccount,
+      routingCtx.selfHostedAgentsByAccount,
+      nowMs,
+    );
+    return routed.length > 0;
+  }
+
+  if (rawAcc.providerType === 'bt_probe' || rawAcc.providerType === 'tcptest') {
+    const catalog = routingCtx.probeCatalogByAccount.get(accountId) ?? [];
+    if (catalog.length > 0) {
+      return catalog.some(
+        (entry) =>
+          (entry.online === undefined || entry.online === true || entry.online === 1) &&
+          entry.probeGroup === group,
+      );
+    }
+  }
+
+  return true;
+}
+
+function pinDiagnosticProbeSelection(
+  accountId: string,
+  groups: readonly ProbeGroup[],
+  checkType: 'icmp_ping' | 'tcping',
+  targetIpVersion: 4 | 6,
+  routingCtx: Ipv6RoutingContext,
+  observedProbeCodesByAccountGroup?: ReadonlyMap<string, string[]>,
+): ProbeSelection {
+  const uniqueGroups = [...new Set(groups)];
+  const rawAcc = routingCtx.rawAccountsById.get(accountId);
+  if (!rawAcc) {
+    return { groups: uniqueGroups, limitPerGroup: 1, ipVersion: targetIpVersion };
+  }
+
+  if (rawAcc.providerType === 'self_hosted') {
+    const agents = routingCtx.selfHostedAgentsByAccount.get(accountId) ?? [];
+    const pinnedAgentIds: string[] = [];
+    const matchedGroups: ProbeGroup[] = [];
+    for (const group of uniqueGroups) {
+      const eligible = getEligibleSelfHostedAgentsForGroup(
+        agents,
+        group,
+        checkType,
+        targetIpVersion,
+      );
+      if (eligible.length > 0) {
+        matchedGroups.push(group);
+        if (!pinnedAgentIds.includes(eligible[0]!.id)) {
+          pinnedAgentIds.push(eligible[0]!.id);
+        }
+      }
+    }
+    return pinnedAgentIds.length > 0
+      ? {
+          groups: matchedGroups,
+          probeCodes: pinnedAgentIds,
+          limitPerGroup: 1,
+          ipVersion: targetIpVersion,
+        }
+      : { groups: uniqueGroups, limitPerGroup: 1, ipVersion: targetIpVersion };
+  }
+
+  if (rawAcc.providerType === 'bt_probe' || rawAcc.providerType === 'tcptest') {
+    const cfg = parseAccountConfigSafe(rawAcc.configJson);
+    const selectedIds =
+      rawAcc.providerType === 'bt_probe' ? extractBtProbeDefaultNodeIds(cfg) : [];
+    const explicitV6Codes = new Set(
+      extractProviderIpv6SupportedProbeCodes(cfg, rawAcc.providerType),
+    );
+    const catalog = routingCtx.probeCatalogByAccount.get(accountId) ?? [];
+    const isOverseasSelection = uniqueGroups.every((g) => g === 'overseas');
+    const domesticGroupCount = uniqueGroups.filter(isDomesticProbeGroup).length;
+    const maxPins = isOverseasSelection ? 1 : Math.min(2, Math.max(1, domesticGroupCount));
+
+    const pinnedCodes: string[] = [];
+    for (const group of uniqueGroups) {
+      if (pinnedCodes.length >= maxPins) break;
+      const matchingCodes: string[] = [];
+      for (const entry of catalog) {
+        const isOnline = entry.online === undefined ? true : entry.online === true || entry.online === 1;
+        if (!isOnline || entry.probeGroup !== group) {
+          continue;
+        }
+        const normCode = normalizeCodeForProvider(rawAcc.providerType, entry.probeCode);
+        if (!normCode) continue;
+        if (targetIpVersion === 6) {
+          const v6Ok =
+            entry.supportsIpv6 === true ||
+            entry.supportsIpv6 === 1 ||
+            explicitV6Codes.has(normCode);
+          if (!v6Ok) continue;
+        }
+        matchingCodes.push(normCode);
+      }
+
+      if (matchingCodes.length > 0) {
+        const matchingSet = new Set(matchingCodes);
+        const preferred = selectedIds.find((id) => matchingSet.has(id)) ?? matchingCodes[0]!;
+        if (!pinnedCodes.includes(preferred)) {
+          pinnedCodes.push(preferred);
+        }
+      }
+    }
+
+    // Empty-catalog fallback 1: pin same-batch observed probeCodes matching this account & group
+    if (pinnedCodes.length === 0 && observedProbeCodesByAccountGroup) {
+      const selectedSet = new Set(selectedIds);
+      for (const group of uniqueGroups) {
+        if (pinnedCodes.length >= maxPins) break;
+        const rawObsCodes = observedProbeCodesByAccountGroup.get(`${accountId}|${group}`) ?? [];
+        const validObsCodes: string[] = [];
+        for (const rawCode of rawObsCodes) {
+          const normCode = normalizeCodeForProvider(rawAcc.providerType, rawCode);
+          if (!normCode) continue;
+          if (rawAcc.providerType === 'bt_probe') {
+            if (!isBtValidQueryNodeId(normCode)) continue;
+            if (group === 'overseas' && !isBtOverseasNodeId(normCode)) continue;
+            if (isDomesticProbeGroup(group) && !isBtDomesticNodeId(normCode)) continue;
+          }
+          if (targetIpVersion === 6 && explicitV6Codes.size > 0 && !explicitV6Codes.has(normCode)) {
+            continue;
+          }
+          if (!validObsCodes.includes(normCode)) {
+            validObsCodes.push(normCode);
+          }
+        }
+        if (validObsCodes.length > 0) {
+          const preferred =
+            selectedSet.size > 0
+              ? (validObsCodes.find((c) => selectedSet.has(c)) ?? validObsCodes[0]!)
+              : validObsCodes[0]!;
+          if (!pinnedCodes.includes(preferred)) {
+            pinnedCodes.push(preferred);
+          }
+        }
+      }
+    }
+
+    // Empty-catalog fallback 2 (bt_probe with selectedNodeIds): pin sign-filtered selectedNodeIds
+    // so AsyncCreditProviderAdapter never falls through to billing all default selectedNodeIds!
+    if (pinnedCodes.length === 0 && rawAcc.providerType === 'bt_probe' && selectedIds.length > 0) {
+      const regionFiltered = selectedIds.filter((id) => {
+        if (targetIpVersion === 6 && explicitV6Codes.size > 0 && !explicitV6Codes.has(id)) {
+          return false;
+        }
+        return isOverseasSelection ? isBtOverseasNodeId(id) : isBtDomesticNodeId(id);
+      });
+      for (const id of regionFiltered) {
+        if (pinnedCodes.length >= maxPins) break;
+        if (!pinnedCodes.includes(id)) {
+          pinnedCodes.push(id);
+        }
+      }
+    }
+
+    if (pinnedCodes.length > 0) {
+      return {
+        groups: uniqueGroups,
+        probeCodes: pinnedCodes,
+        limitPerGroup: 1,
+        ipVersion: targetIpVersion,
+      };
+    }
+  }
+
+  return { groups: uniqueGroups, limitPerGroup: 1, ipVersion: targetIpVersion };
+}
+
+interface DiagnosticProbePlan {
+  providerAccountId: string;
+  probeSelection: ProbeSelection;
+}
+
+function selectDiagnosticProbePlans(params: {
+  checkType: 'icmp_ping' | 'tcping';
+  targetIpVersion: 4 | 6;
+  targetHost: string;
+  resolvedTargetIp: string;
+  failedCnGroups: readonly ProbeGroup[];
+  needCn: boolean;
+  needOverseas: boolean;
+  poolEntries: readonly StageProviderEntry[];
+  observedProvidersByGroup: ReadonlyMap<ProbeGroup, string[]>;
+  observedProbeCodesByAccountGroup?: ReadonlyMap<string, string[]>;
+  routingCtx: Ipv6RoutingContext;
+  nowMs: number;
+}): DiagnosticProbePlan[] {
+  const {
+    checkType,
+    targetIpVersion,
+    targetHost,
+    resolvedTargetIp,
+    failedCnGroups,
+    needCn,
+    needOverseas,
+    poolEntries,
+    observedProvidersByGroup,
+    observedProbeCodesByAccountGroup,
+    routingCtx,
+    nowMs,
+  } = params;
+
+  const plans: DiagnosticProbePlan[] = [];
+
+  // Map pool entries by configured groups (including catalog/agent probeCode mapping)
+  const allPoolIds: string[] = [];
+  const poolIdSet = new Set<string>();
+  const addPoolId = (pid: string) => {
+    if (!poolIdSet.has(pid)) {
+      poolIdSet.add(pid);
+      allPoolIds.push(pid);
+    }
+  };
+  const poolProvidersByGroup = new Map<ProbeGroup, string[]>();
+  const addPoolGroupProvider = (g: ProbeGroup, pid: string) => {
+    const list = poolProvidersByGroup.get(g) ?? [];
+    if (!list.includes(pid)) {
+      list.push(pid);
+      poolProvidersByGroup.set(g, list);
+    }
+  };
+
+  for (const entry of poolEntries) {
+    addPoolId(entry.providerAccountId);
+    const rawAcc = routingCtx.rawAccountsById.get(entry.providerAccountId);
+    const pType = rawAcc?.providerType ?? 'globalping';
+    for (const g of entry.probeSelection.groups ?? []) {
+      addPoolGroupProvider(g, entry.providerAccountId);
+    }
+    if (entry.probeSelection.probeCodes && entry.probeSelection.probeCodes.length > 0) {
+      const codeMap = new Map<string, ProbeGroup>();
+      for (const c of routingCtx.probeCatalogByAccount.get(entry.providerAccountId) ?? []) {
+        const norm = normalizeCodeForProvider(pType, c.probeCode);
+        codeMap.set(c.probeCode.trim(), c.probeGroup);
+        if (norm) codeMap.set(norm, c.probeGroup);
+      }
+      for (const a of routingCtx.selfHostedAgentsByAccount.get(entry.providerAccountId) ?? []) {
+        codeMap.set(a.id, a.probeGroup);
+      }
+      for (const rawCode of entry.probeSelection.probeCodes) {
+        const norm = normalizeCodeForProvider(pType, rawCode);
+        const mapped = codeMap.get(rawCode.trim()) ?? codeMap.get(norm);
+        if (mapped) {
+          addPoolGroupProvider(mapped, entry.providerAccountId);
+        } else if (pType === 'bt_probe' && isBtOverseasNodeId(norm)) {
+          addPoolGroupProvider('overseas', entry.providerAccountId);
+        }
+      }
+    }
+  }
+  for (const [g, pids] of observedProvidersByGroup.entries()) {
+    for (const pid of pids) {
+      addPoolId(pid);
+      addPoolGroupProvider(g, pid);
+    }
+  }
+
+  const eligibleV6Fallbacks =
+    targetIpVersion === 6
+      ? routingCtx.fallbackAccounts.filter((fb) => {
+          const raw = routingCtx.rawAccountsById.get(fb.id);
+          if (!raw) return false;
+          const caps = parseAccountCapabilities(raw);
+          return checkType === 'icmp_ping' ? caps.supportsIcmpPing : caps.supportsTcpPing;
+        })
+      : [];
+
+  const pickProviderForGroup = (
+    group: ProbeGroup,
+    directCandidates: readonly string[],
+    lastResortCandidates: readonly string[],
+  ): string | null => {
+    // 1. Try group-matched pool/observed providers first
+    for (const pid of directCandidates) {
+      if (
+        accountSupportsDiagnosticGroup(
+          pid,
+          group,
+          checkType,
+          targetIpVersion,
+          targetHost,
+          resolvedTargetIp,
+          routingCtx,
+          nowMs,
+        )
+      ) {
+        return pid;
+      }
+    }
+
+    // 2. For IPv6, route via routeTaskForIpVersion using capability-filtered ipv6FallbackProviderIds
+    if (targetIpVersion === 6 && eligibleV6Fallbacks.length > 0) {
+      const anchorId = directCandidates[0] ?? lastResortCandidates[0] ?? allPoolIds[0];
+      const routed = routeTaskForIpVersion(
+        {
+          providerAccountId: anchorId ?? '__v6_fallback__',
+          checkType,
+          targetHost,
+          targetPort: null,
+          targetSni: null,
+          targetIpVersion: 6,
+          resolvedTargetIp,
+          probeSelection: { groups: [group], limitPerGroup: 1, ipVersion: 6 },
+        },
+        anchorId ? routingCtx.accountsById.get(anchorId) : undefined,
+        eligibleV6Fallbacks,
+        routingCtx.probeCatalogByAccount,
+        routingCtx.selfHostedAgentsByAccount,
+        nowMs,
+      );
+      for (const r of routed) {
+        if (
+          accountSupportsDiagnosticGroup(
+            r.providerAccountId,
+            group,
+            checkType,
+            6,
+            targetHost,
+            resolvedTargetIp,
+            routingCtx,
+            nowMs,
+          )
+        ) {
+          return r.providerAccountId;
+        }
+      }
+    }
+
+    // 3. Last resort: try any remaining pool provider capable of serving this group
+    for (const pid of lastResortCandidates) {
+      if (directCandidates.includes(pid)) continue;
+      if (
+        accountSupportsDiagnosticGroup(
+          pid,
+          group,
+          checkType,
+          targetIpVersion,
+          targetHost,
+          resolvedTargetIp,
+          routingCtx,
+          nowMs,
+        )
+      ) {
+        return pid;
+      }
+    }
+
+    return null;
+  };
+
+  // 1. CN diagnostic probes: strictly capped at <= 2 probes (at most 1 per verified failed CN ISP group),
+  // iterating all unique domestic failedCnGroups before stopping so a capable 3rd ISP (e.g. cn_cm) is not dropped.
+  if (needCn) {
+    const candidateCnGroups = [...new Set(failedCnGroups.filter(isDomesticProbeGroup))];
+    const cnGroupsByProvider = new Map<string, ProbeGroup[]>();
+    let pickedCnCount = 0;
+    for (const cnGroup of candidateCnGroups) {
+      if (pickedCnCount >= 2) {
+        break;
+      }
+      const directCandidates = [
+        ...new Set([
+          ...(observedProvidersByGroup.get(cnGroup) ?? []),
+          ...(poolProvidersByGroup.get(cnGroup) ?? []),
+        ]),
+      ];
+      const chosenId = pickProviderForGroup(cnGroup, directCandidates, allPoolIds);
+      if (chosenId) {
+        const list = cnGroupsByProvider.get(chosenId) ?? [];
+        if (!list.includes(cnGroup)) {
+          list.push(cnGroup);
+          cnGroupsByProvider.set(chosenId, list);
+          pickedCnCount += 1;
+        }
+      }
+    }
+    for (const [providerAccountId, groups] of cnGroupsByProvider.entries()) {
+      plans.push({
+        providerAccountId,
+        probeSelection: pinDiagnosticProbeSelection(
+          providerAccountId,
+          groups,
+          checkType,
+          targetIpVersion,
+          routingCtx,
+          observedProbeCodesByAccountGroup,
+        ),
+      });
+    }
+  }
+
+  // 2. Overseas diagnostic probe: strictly 1 probe, preferring zero-cost globalping or overseas self_hosted
+  if (needOverseas) {
+    const overseasPoolIds = [
+      ...new Set([
+        ...(observedProvidersByGroup.get('overseas') ?? []),
+        ...(poolProvidersByGroup.get('overseas') ?? []),
+        ...allPoolIds,
+      ]),
+    ];
+    const rankedOverseasCandidates = [
+      ...overseasPoolIds.filter(
+        (id) => routingCtx.rawAccountsById.get(id)?.providerType === 'globalping',
+      ),
+      ...overseasPoolIds.filter(
+        (id) => routingCtx.rawAccountsById.get(id)?.providerType === 'self_hosted',
+      ),
+      ...overseasPoolIds.filter((id) => {
+        const pt = routingCtx.rawAccountsById.get(id)?.providerType;
+        return pt !== 'globalping' && pt !== 'self_hosted';
+      }),
+    ];
+    const chosenOverseasId = pickProviderForGroup('overseas', rankedOverseasCandidates, []);
+    if (chosenOverseasId) {
+      plans.push({
+        providerAccountId: chosenOverseasId,
+        probeSelection: pinDiagnosticProbeSelection(
+          chosenOverseasId,
+          ['overseas'],
+          checkType,
+          targetIpVersion,
+          routingCtx,
+          observedProbeCodesByAccountGroup,
+        ),
+      });
+    }
+  }
+
+  return plans;
+}
+
+interface BlockDiagnoseCandidate {
+  node: BatchNodeSnapshot;
+  targetIpVersion: 4 | 6;
+  failedCnGroups: ProbeGroup[];
+  observedProvidersByGroup: Map<ProbeGroup, string[]>;
+  observedProbeCodesByAccountGroup: Map<string, string[]>;
+}
+
+async function collectBlockDiagnoseCandidates(
+  db: AppDb,
+  batch: CheckBatchRow,
+  snapshot: BatchSnapshot,
+  allTasks: ReadonlyArray<CheckTaskRow>,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+  controlHealthByGroup: ControlHealthMap,
+  runtime: RuntimeSettings,
+  mainlandLookupCtx?: MainlandProbeLookupContext,
+): Promise<BlockDiagnoseCandidate[]> {
+  if (!snapshot.thresholds.enableGfwBlockScopeDiagnosis || snapshot.nodes.length === 0) {
+    return [];
+  }
+
+  // Fast zero-cost short-circuit: if zero CN TCP observations failed, no node can be gfw_blocked
+  const hasAnyCnTcpFailure = nodeObs.some((obs) => {
+    if (obs.checkType !== 'tcping' || obs.success !== 0 || obs.targetKey.startsWith('aux:')) {
+      return false;
+    }
+    const g = ProbeGroupSchema.safeParse(obs.probeGroup);
+    return g.success && isDomesticProbeGroup(g.data);
+  });
+  if (!hasAnyCnTcpFailure) {
+    return [];
+  }
+
+  const effectiveMainlandLookupCtx =
+    mainlandLookupCtx ?? (await loadMainlandProbeLookupContext(db, snapshot, allTasks));
+
+  const shouldMutateHysteresis = batch.mutateHysteresis === 1 && batch.planId !== null;
+  const existingPlanStatesMap = new Map<string, typeof nodePlanStates.$inferSelect>();
+  if (shouldMutateHysteresis && batch.planId) {
+    const nodeIds = snapshot.nodes.map((n) => n.id);
+    for (const chunk of chunkArray(nodeIds, D1_IN_CHUNK_SIZE)) {
+      const rows = await db
+        .select()
+        .from(nodePlanStates)
+        .where(and(eq(nodePlanStates.planId, batch.planId), inArray(nodePlanStates.nodeId, chunk)))
+        .all();
+      for (const row of rows) {
+        existingPlanStatesMap.set(row.nodeId, row);
+      }
+    }
+  }
+
+  // Load live node rows (for fresh DoH IPs from review stage or auxDiagnosticPorts)
+  const liveNodeById = new Map<string, typeof nodes.$inferSelect>();
+  const allNodeIds = [...new Set(snapshot.nodes.map((n) => n.id))];
+  for (const chunk of chunkArray(allNodeIds, D1_IN_CHUNK_SIZE)) {
+    const rows = await db.select().from(nodes).where(inArray(nodes.id, chunk)).all();
+    for (const row of rows) {
+      liveNodeById.set(row.id, row);
+    }
+  }
+
+  const effectiveDualStackPolicy = resolveEffectiveDualStackPolicy(
+    snapshot.thresholds.dualStackPolicy,
+    snapshot.defaultDualStackPolicy ?? runtime.defaultDualStackPolicy,
+  );
+  const effectiveThresholds: Thresholds = shouldMutateHysteresis
+    ? snapshot.thresholds
+    : {
+        ...snapshot.thresholds,
+        failConfirmRounds: 1,
+        recoverConfirmRounds: 1,
+      };
+  const immediateThresholds: Thresholds = {
+    ...snapshot.thresholds,
+    failConfirmRounds: 1,
+    recoverConfirmRounds: 1,
+  };
+
+  const candidates: BlockDiagnoseCandidate[] = [];
+
+  for (const snapNode of snapshot.nodes) {
+    if (snapNode.probeCapability !== 'tcp_supported') {
+      continue;
+    }
+
+    const liveRow = liveNodeById.get(snapNode.id);
+    const liveV4 = liveRow ? parseStringArrayJson(liveRow.dnsResolvedIpv4Json) : [];
+    const liveV6 = liveRow ? parseStringArrayJson(liveRow.dnsResolvedIpv6Json) : [];
+    const liveAuxPorts = liveRow
+      ? (() => {
+          try {
+            return parseAuxPortList(JSON.parse(liveRow.auxDiagnosticPortsJson));
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+    const enrichedNode: BatchNodeSnapshot = {
+      ...snapNode,
+      ...(liveV4.length > 0 ? { dnsResolvedIpv4: liveV4 } : {}),
+      ...(liveV6.length > 0 ? { dnsResolvedIpv6: liveV6 } : {}),
+      ...((snapNode.auxDiagnosticPorts && snapNode.auxDiagnosticPorts.length > 0)
+        ? {}
+        : liveAuxPorts.length > 0
+          ? { auxDiagnosticPorts: liveAuxPorts }
+          : {}),
+    };
+
+    const matchedObs = nodeObs.filter((o) => observationMatchesNode(o, enrichedNode));
+    if (matchedObs.length === 0) {
+      continue;
+    }
+    const verdictObs = matchedObs.map((o) => toVerdictObservationInput(o, taskById));
+    const nodeTasks = allTasks.filter((t) => taskMatchesNode(t, enrichedNode));
+    const expectedIpFamilies = resolveNodeExpectedIpFamilies(
+      enrichedNode,
+      nodeTasks,
+      snapshot,
+      effectiveDualStackPolicy,
+    );
+    const configuredMainlandProbes = resolveNodeConfiguredMainlandProbes(
+      enrichedNode,
+      nodeTasks,
+      matchedObs,
+      snapshot,
+      effectiveDualStackPolicy,
+      effectiveMainlandLookupCtx,
+    );
+
+    const prevRow = shouldMutateHysteresis ? existingPlanStatesMap.get(enrichedNode.id) : undefined;
+    const prevState: NodePlanHysteresisState | null = prevRow
+      ? {
+          status: normalizeNodeStatus(prevRow.status),
+          rawCandidateStatus: prevRow.rawCandidateStatus
+            ? normalizeNodeStatus(prevRow.rawCandidateStatus)
+            : null,
+          consecutiveAbnormalRounds: prevRow.consecutiveAbnormalRounds,
+          consecutiveHealthyRounds: prevRow.consecutiveHealthyRounds,
+          gfwBlockScope: normalizeGfwBlockScope(prevRow.gfwBlockScope),
+          remediationHint: prevRow.remediationHint ?? null,
+        }
+      : null;
+
+    const fullVerdict = evaluateNodeVerdict({
+      probeCapability: enrichedNode.probeCapability,
+      observations: verdictObs,
+      auxObservations: [],
+      controlHealthByGroup,
+      prevState,
+      thresholds: effectiveThresholds,
+      expectedIpFamilies,
+      configuredMainlandProbes,
+      enableControlCheckOnFailure: snapshot.stagesConfig.enableControlCheckOnFailure,
+    });
+
+    // Spec §5.4.1 hysteresis gate: skip Round-1 observing (confirmedStatus still healthy / non-abnormal)
+    if (!isAbnormalNodeStatus(fullVerdict.confirmedStatus)) {
+      continue;
+    }
+
+    const activeFamilies = new Set<4 | 6>();
+    for (const fam of expectedIpFamilies ?? []) {
+      activeFamilies.add(fam);
+    }
+    for (const o of verdictObs) {
+      if (o.checkType === 'tcping' && (o.ipVersion === 4 || o.ipVersion === 6)) {
+        activeFamilies.add(o.ipVersion);
+      }
+    }
+
+    const buildObservedProvidersByGroup = (fam: 4 | 6): Map<ProbeGroup, string[]> => {
+      const map = new Map<ProbeGroup, string[]>();
+      for (const o of verdictObs) {
+        if (o.checkType !== 'tcping' || o.errorClass === 'probe_error') continue;
+        if (o.ipVersion !== null && o.ipVersion !== undefined && o.ipVersion !== fam) continue;
+        const list = map.get(o.probeGroup) ?? [];
+        if (!list.includes(o.providerAccountId)) {
+          list.push(o.providerAccountId);
+          map.set(o.probeGroup, list);
+        }
+      }
+      return map;
+    };
+
+    const buildObservedProbeCodesByAccountGroup = (fam: 4 | 6): Map<string, string[]> => {
+      const map = new Map<string, string[]>();
+      for (const o of matchedObs) {
+        if (o.checkType !== 'tcping' || o.errorClass === 'probe_error') continue;
+        const parentTask = taskById.get(o.taskId);
+        const obsFam: 4 | 6 =
+          o.ipVersion === 6 || (o.ipVersion === null && parentTask?.targetIpVersion === 6) ? 6 : 4;
+        if (obsFam !== fam) continue;
+        const parsedGroup = ProbeGroupSchema.safeParse(o.probeGroup);
+        if (!parsedGroup.success) continue;
+        const code = o.probeCode?.trim();
+        if (!code) continue;
+        const key = `${o.providerAccountId}|${parsedGroup.data}`;
+        const list = map.get(key) ?? [];
+        if (!list.includes(code)) {
+          list.push(code);
+          map.set(key, list);
+        }
+      }
+      return map;
+    };
+
+    if (activeFamilies.has(4) && activeFamilies.has(6)) {
+      for (const fam of [4, 6] as const) {
+        const famObs = verdictObs.filter((o) => o.ipVersion === fam);
+        if (famObs.length === 0) continue;
+        const famVerdict = evaluateNodeVerdict({
+          probeCapability: enrichedNode.probeCapability,
+          observations: famObs,
+          auxObservations: [],
+          controlHealthByGroup,
+          prevState: null,
+          thresholds: immediateThresholds,
+          expectedIpFamilies: [fam],
+          configuredMainlandProbes,
+          enableControlCheckOnFailure: snapshot.stagesConfig.enableControlCheckOnFailure,
+        });
+        if (famVerdict.candidateStatus === 'gfw_blocked') {
+          const failedCnGroups =
+            famVerdict.evidenceSummary.verifiedFailedCnIspGroups.length > 0
+              ? famVerdict.evidenceSummary.verifiedFailedCnIspGroups
+              : famVerdict.evidenceSummary.failedCnIspGroups;
+          candidates.push({
+            node: enrichedNode,
+            targetIpVersion: fam,
+            failedCnGroups,
+            observedProvidersByGroup: buildObservedProvidersByGroup(fam),
+            observedProbeCodesByAccountGroup: buildObservedProbeCodesByAccountGroup(fam),
+          });
+        }
+      }
+    } else if (fullVerdict.candidateStatus === 'gfw_blocked') {
+      const fam: 4 | 6 = activeFamilies.has(6) ? 6 : 4;
+      const failedCnGroups =
+        fullVerdict.evidenceSummary.verifiedFailedCnIspGroups.length > 0
+          ? fullVerdict.evidenceSummary.verifiedFailedCnIspGroups
+          : fullVerdict.evidenceSummary.failedCnIspGroups;
+      candidates.push({
+        node: enrichedNode,
+        targetIpVersion: fam,
+        failedCnGroups,
+        observedProvidersByGroup: buildObservedProvidersByGroup(fam),
+        observedProbeCodesByAccountGroup: buildObservedProbeCodesByAccountGroup(fam),
+      });
+    }
+  }
+
+  return candidates;
+}
+
+async function buildBlockDiagnoseIcmpTasks(
+  db: AppDb,
+  batch: CheckBatchRow,
+  snapshot: BatchSnapshot,
+  candidates: ReadonlyArray<BlockDiagnoseCandidate>,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+  controlHealthByGroup: ControlHealthMap,
+  runtime: RuntimeSettings,
+  nowMs: number,
+): Promise<{ tasks: CheckTaskInsert[]; chunkables: ChunkableTask[] }> {
+  if (candidates.length === 0) {
+    return { tasks: [], chunkables: [] };
+  }
+
+  const poolEntries = [...snapshot.stagesConfig.primary, ...snapshot.stagesConfig.review];
+  const poolProviderIds = [
+    ...new Set([
+      ...poolEntries.map((e) => e.providerAccountId),
+      ...candidates.flatMap((c) => [...c.observedProvidersByGroup.values()].flat()),
+    ]),
+  ];
+  const effectiveFallbackIds =
+    snapshot.ipv6FallbackProviderIds ?? runtime.ipv6FallbackProviderIds;
+
+  const routingCtx = await loadIpv6RoutingContext(
+    db,
+    poolProviderIds,
+    effectiveFallbackIds,
+    nowMs,
+    undefined,
+    { skipCatalogAndAgents: false },
+  );
+
+  const tasks: CheckTaskInsert[] = [];
+  const chunkables: ChunkableTask[] = [];
+  const dedupSet = new Set<string>();
+
+  for (const cand of candidates) {
+    const icmpStats = getBatchIcmpStatsForNodeFamily(
+      cand.node,
+      cand.targetIpVersion,
+      nodeObs,
+      taskById,
+      controlHealthByGroup,
+    );
+
+    // Spec §5.4.2: reuse existing same-batch valid icmp_ping observations (zero duplicate billing)
+    if (icmpStats.cnSuccess > 0 || (icmpStats.cnTotal > 0 && icmpStats.osTotal > 0)) {
+      continue;
+    }
+
+    const needCn = icmpStats.cnTotal === 0;
+    const needOverseas = icmpStats.osTotal === 0;
+    const pinnedIp = resolvePinnedIpForBlockDiagnose(
+      cand.node,
+      cand.targetIpVersion,
+      nodeObs,
+      taskById,
+    );
+
+    const probePlans = selectDiagnosticProbePlans({
+      checkType: 'icmp_ping',
+      targetIpVersion: cand.targetIpVersion,
+      targetHost: pinnedIp,
+      resolvedTargetIp: pinnedIp,
+      failedCnGroups: cand.failedCnGroups,
+      needCn,
+      needOverseas,
+      poolEntries,
+      observedProvidersByGroup: cand.observedProvidersByGroup,
+      observedProbeCodesByAccountGroup: cand.observedProbeCodesByAccountGroup,
+      routingCtx,
+      nowMs,
+    });
+
+    const targetKey = cand.node.host.toLowerCase();
+    for (const plan of probePlans) {
+      const rawAcc = routingCtx.rawAccountsById.get(plan.providerAccountId);
+      if (!rawAcc) continue;
+      const canonical = canonicalizeProbeSelection(plan.probeSelection);
+      const dedupKey = `${plan.providerAccountId}|${targetKey}|icmp_ping|block_diagnose_icmp|${cand.targetIpVersion}|${canonical}`;
+      if (dedupSet.has(dedupKey)) {
+        continue;
+      }
+      dedupSet.add(dedupKey);
+      const idempotencyKey = await sha256Hex(`${batch.id}|${dedupKey}`);
+      const taskId = `task_${crypto.randomUUID()}`;
+
+      tasks.push({
+        id: taskId,
+        batchId: batch.id,
+        providerAccountId: plan.providerAccountId,
+        targetKey,
+        checkType: 'icmp_ping',
+        phase: 'block_diagnose_icmp',
+        targetHost: pinnedIp,
+        targetPort: null,
+        targetSni: null,
+        targetIpVersion: cand.targetIpVersion,
+        resolvedTargetIp: pinnedIp,
+        probeSelectionJson: JSON.stringify(plan.probeSelection),
+        idempotencyKey,
+        stage: 'pending_submit',
+        deadlineAt: batch.deadlineAt,
+        updatedAt: nowMs,
+      });
+      chunkables.push({
+        id: taskId,
+        estimatedSubrequests: estimateTaskSubrequests(rawAcc.providerType, plan.probeSelection),
+      });
+    }
+  }
+
+  return { tasks, chunkables };
+}
+
+async function buildBlockDiagnoseAuxTasks(
+  db: AppDb,
+  batch: CheckBatchRow,
+  snapshot: BatchSnapshot,
+  candidates: ReadonlyArray<BlockDiagnoseCandidate>,
+  nodeObs: ReadonlyArray<typeof probeObservations.$inferSelect>,
+  taskById: ReadonlyMap<string, CheckTaskRow>,
+  controlHealthByGroup: ControlHealthMap,
+  runtime: RuntimeSettings,
+  nowMs: number,
+): Promise<{ tasks: CheckTaskInsert[]; chunkables: ChunkableTask[] }> {
+  if (candidates.length === 0) {
+    return { tasks: [], chunkables: [] };
+  }
+
+  // Filter strictly to candidates with confirmed ICMP-disabled server (CN ICMP all failed AND OS ICMP all failed) + usable aux ports
+  const eligibleAuxCandidates: Array<{ cand: BlockDiagnoseCandidate; auxPorts: number[] }> = [];
+  for (const cand of candidates) {
+    const icmpStats = getBatchIcmpStatsForNodeFamily(
+      cand.node,
+      cand.targetIpVersion,
+      nodeObs,
+      taskById,
+      controlHealthByGroup,
+    );
+    if (
+      !(
+        icmpStats.cnTotal > 0 &&
+        icmpStats.cnSuccess === 0 &&
+        icmpStats.osTotal > 0 &&
+        icmpStats.osSuccess === 0
+      )
+    ) {
+      continue;
+    }
+
+    const nodeAuxPorts = cand.node.auxDiagnosticPorts ?? [];
+    const baseAuxPorts =
+      nodeAuxPorts.length > 0 ? nodeAuxPorts : runtime.globalAuxDiagnosticPorts;
+    const auxPorts = [...new Set(baseAuxPorts)]
+      .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535 && p !== cand.node.port)
+      .slice(0, 2);
+
+    if (auxPorts.length > 0) {
+      eligibleAuxCandidates.push({ cand, auxPorts });
+    }
+  }
+
+  if (eligibleAuxCandidates.length === 0) {
+    return { tasks: [], chunkables: [] };
+  }
+
+  const poolEntries = [...snapshot.stagesConfig.primary, ...snapshot.stagesConfig.review];
+  const poolProviderIds = [
+    ...new Set([
+      ...poolEntries.map((e) => e.providerAccountId),
+      ...eligibleAuxCandidates.flatMap(({ cand }) => [
+        ...cand.observedProvidersByGroup.values(),
+      ].flat()),
+    ]),
+  ];
+  const effectiveFallbackIds =
+    snapshot.ipv6FallbackProviderIds ?? runtime.ipv6FallbackProviderIds;
+
+  const routingCtx = await loadIpv6RoutingContext(
+    db,
+    poolProviderIds,
+    effectiveFallbackIds,
+    nowMs,
+    undefined,
+    { skipCatalogAndAgents: false },
+  );
+
+  const tasks: CheckTaskInsert[] = [];
+  const chunkables: ChunkableTask[] = [];
+  const dedupSet = new Set<string>();
+
+  for (const { cand, auxPorts } of eligibleAuxCandidates) {
+    const pinnedIp = resolvePinnedIpForBlockDiagnose(
+      cand.node,
+      cand.targetIpVersion,
+      nodeObs,
+      taskById,
+    );
+
+    for (const auxPort of auxPorts) {
+      const targetKey = `aux:${cand.node.endpointKey}|p:${auxPort}|v${cand.targetIpVersion}`;
+      const existingAux = getBatchAuxStatsForTargetKey(
+        targetKey,
+        cand.targetIpVersion,
+        nodeObs,
+        taskById,
+        controlHealthByGroup,
+      );
+      const needCn = existingAux.cnTotal === 0;
+      const needOverseas = existingAux.osTotal === 0;
+      if (!needCn && !needOverseas) {
+        continue;
+      }
+
+      const probePlans = selectDiagnosticProbePlans({
+        checkType: 'tcping',
+        targetIpVersion: cand.targetIpVersion,
+        targetHost: pinnedIp,
+        resolvedTargetIp: pinnedIp,
+        failedCnGroups: cand.failedCnGroups,
+        needCn,
+        needOverseas,
+        poolEntries,
+        observedProvidersByGroup: cand.observedProvidersByGroup,
+        observedProbeCodesByAccountGroup: cand.observedProbeCodesByAccountGroup,
+        routingCtx,
+        nowMs,
+      });
+
+      for (const plan of probePlans) {
+        const rawAcc = routingCtx.rawAccountsById.get(plan.providerAccountId);
+        if (!rawAcc) continue;
+        const canonical = canonicalizeProbeSelection(plan.probeSelection);
+        const dedupKey = `${plan.providerAccountId}|${targetKey}|tcping|block_diagnose_aux|${cand.targetIpVersion}|${canonical}`;
+        if (dedupSet.has(dedupKey)) {
+          continue;
+        }
+        dedupSet.add(dedupKey);
+        const idempotencyKey = await sha256Hex(`${batch.id}|${dedupKey}`);
+        const taskId = `task_${crypto.randomUUID()}`;
+
+        tasks.push({
+          id: taskId,
+          batchId: batch.id,
+          providerAccountId: plan.providerAccountId,
+          targetKey,
+          checkType: 'tcping',
+          phase: 'block_diagnose_aux',
+          targetHost: pinnedIp,
+          targetPort: auxPort,
+          targetSni: null,
+          targetIpVersion: cand.targetIpVersion,
+          resolvedTargetIp: pinnedIp,
+          probeSelectionJson: JSON.stringify(plan.probeSelection),
+          idempotencyKey,
+          stage: 'pending_submit',
+          deadlineAt: batch.deadlineAt,
+          updatedAt: nowMs,
+        });
+        chunkables.push({
+          id: taskId,
+          estimatedSubrequests: estimateTaskSubrequests(rawAcc.providerType, plan.probeSelection),
+        });
+      }
+    }
+  }
+
   return { tasks, chunkables };
 }
 
@@ -2808,7 +5825,7 @@ async function commitFanoutStage(
   env: Cloudflare.Env,
   batch: CheckBatchRow,
   expectedCurrentStage: string,
-  nextStage: 'review' | 'control',
+  nextStage: 'review' | 'control' | 'block_diagnose_icmp' | 'block_diagnose_aux',
   fanoutTasks: readonly CheckTaskInsert[],
   fanoutChunkables: readonly ChunkableTask[],
   chunkSize: number,
@@ -2949,38 +5966,65 @@ export async function handleFinalizeBatch(
     .where(eq(probeObservations.batchId, batch.id))
     .all();
 
+  const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const controlTasks = allTasks.filter((t) => t.phase === 'control');
   const controlTaskIds = new Set(controlTasks.map((t) => t.id));
   const controlObs = allObs.filter((o) => controlTaskIds.has(o.taskId));
   const nodeObs = allObs.filter((o) => !controlTaskIds.has(o.taskId));
 
-  // Track (providerAccountId:probeGroup) pairs that already have control tasks
+  // Track (providerAccountId:probeGroup:v{4|6}) tuples that already have control tasks
   const existingControlKeys = new Set<string>();
   for (const ct of controlTasks) {
+    const ipFamily: 4 | 6 = ct.targetIpVersion === 6 ? 6 : 4;
     const sel = parseProbeSelectionSafe(ct.probeSelectionJson);
     for (const g of sel.groups ?? []) {
-      existingControlKeys.add(`${ct.providerAccountId}:${g}`);
+      existingControlKeys.add(`${ct.providerAccountId}:${g}:v${ipFamily}`);
     }
   }
   for (const co of controlObs) {
-    existingControlKeys.add(`${co.providerAccountId}:${co.probeGroup}`);
+    const parentTask = taskById.get(co.taskId);
+    const ipFamily: 4 | 6 =
+      co.ipVersion === 6 || (co.ipVersion === null && parentTask?.targetIpVersion === 6) ? 6 : 4;
+    existingControlKeys.add(`${co.providerAccountId}:${co.probeGroup}:v${ipFamily}`);
   }
 
-  // Two-stage quota_saver fan-out & failure-only control fan-out (skip when force-finalizing past deadline)
+  const controlHealthByGroup = computeControlHealthByGroup(controlTasks, controlObs, taskById);
+
+  // Explicit stage pipeline (Spec §3 & §5.4):
+  // primary -> review -> control -> block_diagnose_icmp -> block_diagnose_aux -> finalizing -> done
+  // Each optional stage zero-cost-skips directly to the next when it has 0 tasks to emit.
   if (!forceFinalize && nowMs < batch.deadlineAt) {
-    // Only TCPing failures trigger review/control fan-out (icmp_ping/dns/tls_sni are diagnostic-only)
-    const failedPairs: Array<{ providerAccountId: string; probeGroup: ProbeGroup }> = [];
+    // Only primary/review TCPing failures trigger review/control fan-out (icmp_ping/dns/tls_sni/aux are excluded)
+    const failedPairs: Array<{
+      providerAccountId: string;
+      probeGroup: ProbeGroup;
+      ipFamily: 4 | 6;
+    }> = [];
     for (const obs of nodeObs) {
-      if (obs.checkType === 'tcping' && obs.success === 0) {
+      if (obs.checkType === 'tcping' && obs.success === 0 && !obs.targetKey.startsWith('aux:')) {
         const parsedGroup = ProbeGroupSchema.safeParse(obs.probeGroup);
         if (parsedGroup.success) {
+          const parentTask = taskById.get(obs.taskId);
+          const ipFamily: 4 | 6 =
+            obs.ipVersion === 6 || (obs.ipVersion === null && parentTask?.targetIpVersion === 6)
+              ? 6
+              : 4;
           failedPairs.push({
             providerAccountId: obs.providerAccountId,
             probeGroup: parsedGroup.data,
+            ipFamily,
           });
         }
       }
     }
+
+    let cachedRuntime: RuntimeSettings | null = null;
+    const getRuntime = async (): Promise<RuntimeSettings> => {
+      if (!cachedRuntime) {
+        cachedRuntime = await loadRuntimeSettings(db);
+      }
+      return cachedRuntime;
+    };
 
     if (batch.currentStage === 'primary' && snapshot.checkStrategy === 'quota_saver') {
       const primaryTasks = allTasks.filter((t) => t.phase === 'primary');
@@ -3009,11 +6053,72 @@ export async function handleFinalizeBatch(
       }
 
       if (failedNodes.length > 0) {
+        const runtime = await getRuntime();
+        const effectiveFallbackIds =
+          snapshot.ipv6FallbackProviderIds ?? runtime.ipv6FallbackProviderIds;
+        const effectiveDualStackPolicy = resolveEffectiveDualStackPolicy(
+          snapshot.thresholds.dualStackPolicy,
+          snapshot.defaultDualStackPolicy ?? runtime.defaultDualStackPolicy,
+        );
+
         const reviewTasks: CheckTaskInsert[] = [];
         const reviewChunkables: ChunkableTask[] = [];
 
         const reviewEntries = snapshot.stagesConfig.review;
         if (reviewEntries.length > 0) {
+          // Spec §6.1: Before review fan-out, force-refresh DoH for up to 6 unique failed domain hosts
+          // whose dns_checked_at is older than 15 minutes (without mutating check_batches.snapshot_json).
+          const liveFailedNodeById = new Map<string, typeof nodes.$inferSelect>();
+          const failedNodeIds = [...new Set(failedNodes.map((n) => n.id))];
+          for (const idChunk of chunkArray(failedNodeIds, D1_IN_CHUNK_SIZE)) {
+            const rows = await db.select().from(nodes).where(inArray(nodes.id, idChunk)).all();
+            for (const row of rows) {
+              liveFailedNodeById.set(row.id, row);
+            }
+          }
+
+          const dohRefreshRes =
+            liveFailedNodeById.size > 0
+              ? await refreshNodesDoh(db, [...liveFailedNodeById.values()], {
+                  budget: new SubrequestBudget(REVIEW_DOH_MAX_HOSTS * 2),
+                  maxUniqueHosts: REVIEW_DOH_MAX_HOSTS,
+                  endpoints: runtime.dohEndpoints,
+                  defaultTtlSec: runtime.dnsCacheDefaultTtlSec,
+                  nowMs,
+                  staleBeforeMs: nowMs - REVIEW_DOH_STALE_MS,
+                  fetchImpl: opts?.dohFetch ?? opts?.fetchImpl,
+                  logger,
+                })
+              : null;
+
+          const effectiveFailedNodes: BatchNodeSnapshot[] = failedNodes.map((node) => {
+            const liveRow =
+              dohRefreshRes?.updatedNodesById.get(node.id) ?? liveFailedNodeById.get(node.id);
+            if (liveRow) {
+              const parsedProto = IpProtocolSchema.safeParse(liveRow.detectedIpProtocol);
+              const parsedSrc = IpProtocolSourceSchema.safeParse(liveRow.ipProtocolSource);
+              const parsedOverride = IpVersionOverrideSchema.safeParse(liveRow.ipVersionOverride);
+              return {
+                ...node,
+                tags: parseStringArrayJson(liveRow.tagsJson),
+                ipVersionOverride: parsedOverride.success ? parsedOverride.data : 'auto',
+                detectedIpProtocol: parsedProto.success ? parsedProto.data : 'unknown',
+                ipProtocolSource: parsedSrc.success ? parsedSrc.data : 'unknown',
+                dnsResolvedIpv4: parseStringArrayJson(liveRow.dnsResolvedIpv4Json),
+                dnsResolvedIpv6: parseStringArrayJson(liveRow.dnsResolvedIpv6Json),
+              };
+            }
+            // Legacy pre-V0.2.1 snapshot row without live D1 node record
+            if (node.detectedIpProtocol === undefined) {
+              return {
+                ...node,
+                detectedIpProtocol: 'ipv4',
+                ipProtocolSource: 'dns_a_only',
+              };
+            }
+            return node;
+          });
+
           const mergedReviewTemplates = mergeAndFilterStageEntries(
             reviewEntries,
             snapshot.enabledCheckTypes,
@@ -3021,7 +6126,6 @@ export async function handleFinalizeBatch(
           const reviewProviderIds = [
             ...new Set(mergedReviewTemplates.map((t) => t.providerAccountId)),
           ];
-          const accountsMap = await loadProviderAccountsMap(db, reviewProviderIds);
           const allowedReviewProviders = new Set<string>();
           for (const pid of reviewProviderIds) {
             const guard = await checkProviderBudgetAndCircuit(db, pid, nowMs);
@@ -3030,47 +6134,104 @@ export async function handleFinalizeBatch(
             }
           }
 
+          const effectiveVersionsByNodeId = new Map<string, Array<4 | 6>>();
+          let anyIpv6InReview = false;
+          for (const efNode of effectiveFailedNodes) {
+            const versions = resolveNodeEffectiveIpVersionsForBatch(
+              efNode,
+              effectiveDualStackPolicy,
+            );
+            effectiveVersionsByNodeId.set(efNode.id, versions);
+            if (versions.includes(6)) {
+              anyIpv6InReview = true;
+            }
+          }
+
+          const reviewIpv6Ctx = await loadIpv6RoutingContext(
+            db,
+            reviewProviderIds,
+            effectiveFallbackIds,
+            nowMs,
+            allowedReviewProviders,
+            { skipCatalogAndAgents: !anyIpv6InReview },
+          );
+
           const dedupSet = new Set<string>();
           for (const tpl of mergedReviewTemplates) {
-            if (!allowedReviewProviders.has(tpl.providerAccountId)) {
-              continue;
-            }
-            const account = accountsMap.get(tpl.providerAccountId);
-            if (!account) {
-              continue;
-            }
-            for (const node of failedNodes) {
-              const spec = buildTargetSpec(node, tpl.checkType);
-              const dedupKey = `${tpl.providerAccountId}|${spec.targetKey}|${tpl.checkType}|review|${tpl.canonicalSelection}`;
-              if (dedupSet.has(dedupKey)) {
+            const primaryRoutingAcc = reviewIpv6Ctx.accountsById.get(tpl.providerAccountId);
+            for (const efNode of effectiveFailedNodes) {
+              const nodeVersions = effectiveVersionsByNodeId.get(efNode.id) ?? [];
+              const targetVersions = intersectIpVersions(
+                nodeVersions,
+                tpl.probeSelection.ipVersion,
+              );
+              if (targetVersions.length === 0) {
                 continue;
               }
-              dedupSet.add(dedupKey);
-              const idempotencyKey = await sha256Hex(`${batch.id}|${dedupKey}`);
-              const taskId = `task_${crypto.randomUUID()}`;
-              reviewTasks.push({
-                id: taskId,
-                batchId: batch.id,
-                providerAccountId: tpl.providerAccountId,
-                targetKey: spec.targetKey,
-                checkType: tpl.checkType,
-                phase: 'review',
-                targetHost: spec.targetHost,
-                targetPort: spec.targetPort,
-                targetSni: spec.targetSni,
-                probeSelectionJson: JSON.stringify(tpl.probeSelection),
-                idempotencyKey,
-                stage: 'pending_submit',
-                deadlineAt: batch.deadlineAt,
-                updatedAt: nowMs,
-              });
-              reviewChunkables.push({
-                id: taskId,
-                estimatedSubrequests: estimateTaskSubrequests(
-                  account.providerType,
-                  tpl.probeSelection,
-                ),
-              });
+
+              const spec = buildTargetSpec(efNode, tpl.checkType);
+              for (const targetIpVersion of targetVersions) {
+                if (targetIpVersion === 4 && !allowedReviewProviders.has(tpl.providerAccountId)) {
+                  continue;
+                }
+                const resolvedTargetIp = resolveNodeTargetIpForVersion(efNode, targetIpVersion);
+                const routedSpecs = routeTaskForIpVersion(
+                  {
+                    providerAccountId: tpl.providerAccountId,
+                    checkType: tpl.checkType,
+                    targetHost: spec.targetHost,
+                    targetPort: spec.targetPort,
+                    targetSni: spec.targetSni,
+                    targetIpVersion,
+                    resolvedTargetIp,
+                    probeSelection: tpl.probeSelection,
+                  },
+                  primaryRoutingAcc,
+                  reviewIpv6Ctx.fallbackAccounts,
+                  reviewIpv6Ctx.probeCatalogByAccount,
+                  reviewIpv6Ctx.selfHostedAgentsByAccount,
+                );
+
+                for (const routed of routedSpecs) {
+                  const routedAccount = reviewIpv6Ctx.rawAccountsById.get(routed.providerAccountId);
+                  if (!routedAccount) {
+                    continue;
+                  }
+                  const routedCanonical = canonicalizeProbeSelection(routed.probeSelection);
+                  const dedupKey = `${routed.providerAccountId}|${spec.targetKey}|${routed.checkType}|review|${routed.targetIpVersion}|${routedCanonical}`;
+                  if (dedupSet.has(dedupKey)) {
+                    continue;
+                  }
+                  dedupSet.add(dedupKey);
+                  const idempotencyKey = await sha256Hex(`${batch.id}|${dedupKey}`);
+                  const taskId = `task_${crypto.randomUUID()}`;
+                  reviewTasks.push({
+                    id: taskId,
+                    batchId: batch.id,
+                    providerAccountId: routed.providerAccountId,
+                    targetKey: spec.targetKey,
+                    checkType: routed.checkType,
+                    phase: 'review',
+                    targetHost: spec.targetHost,
+                    targetPort: spec.targetPort,
+                    targetSni: spec.targetSni,
+                    targetIpVersion: routed.targetIpVersion,
+                    resolvedTargetIp: routed.resolvedTargetIp ?? null,
+                    probeSelectionJson: JSON.stringify(routed.probeSelection),
+                    idempotencyKey,
+                    stage: 'pending_submit',
+                    deadlineAt: batch.deadlineAt,
+                    updatedAt: nowMs,
+                  });
+                  reviewChunkables.push({
+                    id: taskId,
+                    estimatedSubrequests: estimateTaskSubrequests(
+                      routedAccount.providerType,
+                      routed.probeSelection,
+                    ),
+                  });
+                }
+              }
             }
           }
         }
@@ -3082,6 +6243,7 @@ export async function handleFinalizeBatch(
               snapshot,
               failedPairs,
               existingControlKeys,
+              effectiveFallbackIds,
               nowMs,
             )
           : { tasks: [], chunkables: [] };
@@ -3111,12 +6273,15 @@ export async function handleFinalizeBatch(
       snapshot.stagesConfig.enableControlCheckOnFailure &&
       failedPairs.length > 0
     ) {
+      const effectiveFallbackIds =
+        snapshot.ipv6FallbackProviderIds ?? (await getRuntime()).ipv6FallbackProviderIds;
       const controlGen = await buildControlTasksForFailedGroups(
         db,
         batch,
         snapshot,
         failedPairs,
         existingControlKeys,
+        effectiveFallbackIds,
         nowMs,
       );
 
@@ -3133,6 +6298,95 @@ export async function handleFinalizeBatch(
           nowMs,
           logger,
         );
+      }
+    }
+
+    // Two-stage GFW secondary diagnosis: block_diagnose_icmp -> block_diagnose_aux (Spec §5.4)
+    const canRunBlockDiagnoseIcmp =
+      batch.currentStage === 'primary' ||
+      batch.currentStage === 'review' ||
+      batch.currentStage === 'control';
+    const canRunBlockDiagnoseAux =
+      canRunBlockDiagnoseIcmp || batch.currentStage === 'block_diagnose_icmp';
+
+    if (canRunBlockDiagnoseAux && snapshot.thresholds.enableGfwBlockScopeDiagnosis) {
+      const hasAnyCnFailure = nodeObs.some((obs) => {
+        if (obs.checkType !== 'tcping' || obs.success !== 0 || obs.targetKey.startsWith('aux:')) {
+          return false;
+        }
+        const g = ProbeGroupSchema.safeParse(obs.probeGroup);
+        return g.success && isDomesticProbeGroup(g.data);
+      });
+
+      if (hasAnyCnFailure) {
+        const runtime = await getRuntime();
+        const diagCandidates = await collectBlockDiagnoseCandidates(
+          db,
+          batch,
+          snapshot,
+          allTasks,
+          nodeObs,
+          taskById,
+          controlHealthByGroup,
+          runtime,
+        );
+
+        if (diagCandidates.length > 0) {
+          if (canRunBlockDiagnoseIcmp) {
+            const icmpGen = await buildBlockDiagnoseIcmpTasks(
+              db,
+              batch,
+              snapshot,
+              diagCandidates,
+              nodeObs,
+              taskById,
+              controlHealthByGroup,
+              runtime,
+              nowMs,
+            );
+            if (icmpGen.tasks.length > 0) {
+              return await commitFanoutStage(
+                db,
+                env,
+                batch,
+                batch.currentStage,
+                'block_diagnose_icmp',
+                icmpGen.tasks,
+                icmpGen.chunkables,
+                snapshot.pollingConfig.chunkSize,
+                nowMs,
+                logger,
+              );
+            }
+          }
+
+          // Zero-cost fall-through if ICMP already existed (or after block_diagnose_icmp completed)
+          const auxGen = await buildBlockDiagnoseAuxTasks(
+            db,
+            batch,
+            snapshot,
+            diagCandidates,
+            nodeObs,
+            taskById,
+            controlHealthByGroup,
+            runtime,
+            nowMs,
+          );
+          if (auxGen.tasks.length > 0) {
+            return await commitFanoutStage(
+              db,
+              env,
+              batch,
+              batch.currentStage,
+              'block_diagnose_aux',
+              auxGen.tasks,
+              auxGen.chunkables,
+              snapshot.pollingConfig.chunkSize,
+              nowMs,
+              logger,
+            );
+          }
+        }
       }
     }
   }
@@ -3161,32 +6415,6 @@ export async function handleFinalizeBatch(
   }
 
   try {
-    // Compute controlHealthByGroup from phase = 'control' observations
-    const controlObsByKey = new Map<string, Array<typeof probeObservations.$inferSelect>>();
-    for (const obs of controlObs) {
-      const key = `${obs.providerAccountId}:${obs.probeGroup}`;
-      const list = controlObsByKey.get(key) ?? [];
-      list.push(obs);
-      controlObsByKey.set(key, list);
-    }
-
-    const controlHealthRecord: Record<string, boolean> = {};
-    for (const [key, list] of controlObsByKey.entries()) {
-      controlHealthRecord[key] = list.some((o) => o.success === 1 && o.errorClass !== 'probe_error');
-    }
-    for (const ct of controlTasks) {
-      if (ct.errorCode === 'PROBE_UNAVAILABLE') {
-        const sel = parseProbeSelectionSafe(ct.probeSelectionJson);
-        for (const g of sel.groups ?? []) {
-          const key = `${ct.providerAccountId}:${g}`;
-          if (!Object.prototype.hasOwnProperty.call(controlHealthRecord, key)) {
-            controlHealthRecord[key] = false;
-          }
-        }
-      }
-    }
-    const controlHealthByGroup: ControlHealthMap = controlHealthRecord;
-
     // Idempotency: load already-persisted summaries for this batch so retries never insert duplicates
     const existingSummaries = await db
       .select({ nodeId: nodeBatchSummaries.nodeId })
@@ -3196,6 +6424,8 @@ export async function handleFinalizeBatch(
     const existingSummaryNodeIds = new Set(existingSummaries.map((r) => r.nodeId));
 
     const shouldMutateHysteresis = batch.mutateHysteresis === 1 && batch.planId !== null;
+    const shouldLightUpManualCurrentState =
+      !shouldMutateHysteresis && batch.triggerType === 'manual_node';
     const existingPlanStatesMap = new Map<string, typeof nodePlanStates.$inferSelect>();
 
     if (shouldMutateHysteresis && batch.planId && snapshot.nodes.length > 0) {
@@ -3212,8 +6442,31 @@ export async function handleFinalizeBatch(
       }
     }
 
+    const effectiveDualStackPolicy = resolveEffectiveDualStackPolicy(
+      snapshot.thresholds.dualStackPolicy,
+      snapshot.defaultDualStackPolicy ?? 'dual_both',
+    );
+    const mainlandLookupCtx =
+      snapshot.nodes.length > 0
+        ? await loadMainlandProbeLookupContext(db, snapshot, allTasks)
+        : {
+            accountsById: new Map(),
+            probeCatalogByAccount: new Map(),
+            selfHostedAgentsByAccount: new Map(),
+          };
+
     const summaryRows: Array<typeof nodeBatchSummaries.$inferInsert> = [];
     const planStateUpserts: Array<typeof nodePlanStates.$inferInsert> = [];
+    const manualCurrentStateCandidates: Array<{
+      nodeId: string;
+      status: NodeStatus;
+      gfwBlockScope: GfwBlockScope;
+      remediationHint: string | null;
+      ruleVersion: string;
+      explanationText: string;
+      evidenceSummaryJson: string;
+      isValidCheck: boolean;
+    }> = [];
 
     for (const node of snapshot.nodes) {
       const alreadySummarized = existingSummaryNodeIds.has(node.id);
@@ -3222,42 +6475,48 @@ export async function handleFinalizeBatch(
         shouldMutateHysteresis && prevRow && prevRow.lastBatchId === batch.id,
       );
 
-      if (alreadySummarized && (!shouldMutateHysteresis || alreadyMutatedPlanState)) {
+      if (
+        alreadySummarized &&
+        (!shouldMutateHysteresis || alreadyMutatedPlanState) &&
+        !shouldLightUpManualCurrentState
+      ) {
         continue;
       }
 
       const matchedObs = nodeObs.filter((o) => observationMatchesNode(o, node));
-      const verdictObs: VerdictObservationInput[] = matchedObs.map((o) => ({
-        probeCode: o.probeCode,
-        probeGroup: (ProbeGroupSchema.safeParse(o.probeGroup).success
-          ? o.probeGroup
-          : 'other') as ProbeGroup,
-        probeLabel: o.probeLabel,
-        ipVersion: o.ipVersion === 4 || o.ipVersion === 6 ? o.ipVersion : null,
-        resolvedIp: o.resolvedIp,
-        connectedIpKnown: o.connectedIpKnown !== 0,
-        success: o.success === 1,
-        lossPct: o.lossPct,
-        rttMinMs: o.rttMinMs,
-        rttAvgMs: o.rttAvgMs,
-        rttMaxMs: o.rttMaxMs,
-        tlsCertSubject: o.tlsCertSubject,
-        errorClass: (o.errorClass ?? 'none') as ObservationErrorClass,
-        errorDetail: o.errorDetail,
-        observedAt: o.observedAt,
-        checkType: (CheckTypeSchema.safeParse(o.checkType).success
-          ? o.checkType
-          : 'tcping') as CheckType,
-        providerAccountId: o.providerAccountId,
-      }));
+      const matchedAuxObs = nodeObs.filter((o) => auxObservationMatchesNode(o, node));
+      const verdictObs: VerdictObservationInput[] = matchedObs.map((o) =>
+        toVerdictObservationInput(o, taskById),
+      );
+      const verdictAuxObs: VerdictObservationInput[] = matchedAuxObs.map((o) =>
+        toVerdictObservationInput(o, taskById),
+      );
+      const nodeTasks = allTasks.filter((t) => taskMatchesNode(t, node));
+      const expectedIpFamilies = resolveNodeExpectedIpFamilies(
+        node,
+        nodeTasks,
+        snapshot,
+        effectiveDualStackPolicy,
+      );
+      const configuredMainlandProbes = resolveNodeConfiguredMainlandProbes(
+        node,
+        nodeTasks,
+        matchedObs,
+        snapshot,
+        effectiveDualStackPolicy,
+        mainlandLookupCtx,
+      );
 
       const prevState: NodePlanHysteresisState | null = prevRow
         ? {
-            status: prevRow.status as NodePlanHysteresisState['status'],
-            rawCandidateStatus:
-              (prevRow.rawCandidateStatus as NodePlanHysteresisState['rawCandidateStatus']) ?? null,
+            status: normalizeNodeStatus(prevRow.status),
+            rawCandidateStatus: prevRow.rawCandidateStatus
+              ? normalizeNodeStatus(prevRow.rawCandidateStatus)
+              : null,
             consecutiveAbnormalRounds: prevRow.consecutiveAbnormalRounds,
             consecutiveHealthyRounds: prevRow.consecutiveHealthyRounds,
+            gfwBlockScope: normalizeGfwBlockScope(prevRow.gfwBlockScope),
+            remediationHint: prevRow.remediationHint ?? null,
           }
         : null;
 
@@ -3272,14 +6531,43 @@ export async function handleFinalizeBatch(
       const verdict = evaluateNodeVerdict({
         probeCapability: node.probeCapability,
         observations: verdictObs,
+        auxObservations: verdictAuxObs,
         controlHealthByGroup,
         prevState,
         thresholds: effectiveThresholds,
+        expectedIpFamilies,
+        configuredMainlandProbes,
+        enableControlCheckOnFailure: snapshot.stagesConfig.enableControlCheckOnFailure,
       });
+
+      let explanationText = verdict.explanationText;
+      if (verdict.candidateStatus === 'check_error_indeterminate' && matchedObs.length === 0) {
+        const normHost = normalizeHost(node.host);
+        const isDomainHost = normHost.length > 0 && !isValidIpv4(normHost) && !isValidIpv6(normHost);
+        if (
+          nodeTasks.length === 0 &&
+          node.detectedIpProtocol === 'unknown' &&
+          (node.ipVersionOverride ?? 'auto') === 'auto' &&
+          isDomainHost
+        ) {
+          explanationText = '【无法判断】域名协议识别中，等待 DoH 解析完成后自动检测。';
+        } else if (
+          nodeTasks.some((t) => t.targetIpVersion === 6 && t.errorCode === 'PROBE_UNAVAILABLE')
+        ) {
+          explanationText =
+            '【无法判断】该节点为 IPv6 节点，请配置支持 IPv6 的自建探针、Globalping 或在宝塔账号中标记 IPv6 探针。';
+        }
+      }
 
       const summaryStatus = shouldMutateHysteresis
         ? verdict.confirmedStatus
         : verdict.candidateStatus;
+      const summaryGfwBlockScope: GfwBlockScope = shouldMutateHysteresis
+        ? verdict.gfwBlockScope
+        : verdict.candidateGfwBlockScope;
+      const summaryRemediationHint = shouldMutateHysteresis
+        ? verdict.remediationHint
+        : verdict.candidateRemediationHint;
       const evidenceJson = JSON.stringify(verdict.evidenceSummary);
 
       if (!alreadySummarized) {
@@ -3288,12 +6576,23 @@ export async function handleFinalizeBatch(
           batchId: batch.id,
           planId: batch.planId,
           nodeId: node.id,
-          status: alreadyMutatedPlanState && prevRow ? prevRow.status : summaryStatus,
+          status:
+            alreadyMutatedPlanState && prevRow
+              ? normalizeNodeStatus(prevRow.status)
+              : summaryStatus,
+          gfwBlockScope:
+            alreadyMutatedPlanState && prevRow
+              ? normalizeGfwBlockScope(prevRow.gfwBlockScope)
+              : summaryGfwBlockScope,
+          remediationHint:
+            alreadyMutatedPlanState && prevRow
+              ? (prevRow.remediationHint ?? summaryRemediationHint)
+              : summaryRemediationHint,
           ruleVersion: verdict.ruleVersion,
           cnTcpSuccessRate: verdict.evidenceSummary.cnTcpSuccessRatePct,
           overseasTcpSuccessRate: verdict.evidenceSummary.overseasTcpSuccessRatePct,
           avgRttMs: verdict.evidenceSummary.avgRttMs,
-          explanationText: verdict.explanationText,
+          explanationText,
           evidenceSummaryJson: evidenceJson,
           createdAt: nowMs,
         });
@@ -3306,6 +6605,8 @@ export async function handleFinalizeBatch(
           planId: batch.planId,
           status: verdict.confirmedStatus,
           rawCandidateStatus: verdict.candidateStatus,
+          gfwBlockScope: verdict.gfwBlockScope,
+          remediationHint: verdict.remediationHint,
           consecutiveAbnormalRounds: verdict.consecutiveAbnormalRounds,
           consecutiveHealthyRounds: verdict.consecutiveHealthyRounds,
           lastBatchId: batch.id,
@@ -3315,8 +6616,21 @@ export async function handleFinalizeBatch(
             ? nowMs
             : (prevRow?.lastStatusChangedAt ?? (prevRow ? null : nowMs)),
           ruleVersion: verdict.ruleVersion,
-          explanationText: verdict.explanationText,
+          explanationText,
           evidenceSummaryJson: evidenceJson,
+        });
+      }
+
+      if (shouldLightUpManualCurrentState) {
+        manualCurrentStateCandidates.push({
+          nodeId: node.id,
+          status: verdict.candidateStatus,
+          gfwBlockScope: verdict.candidateGfwBlockScope,
+          remediationHint: verdict.candidateRemediationHint,
+          ruleVersion: verdict.ruleVersion,
+          explanationText,
+          evidenceSummaryJson: evidenceJson,
+          isValidCheck: verdict.candidateStatus !== 'check_error_indeterminate',
         });
       }
     }
@@ -3344,6 +6658,8 @@ export async function handleFinalizeBatch(
               set: {
                 status: row.status,
                 rawCandidateStatus: row.rawCandidateStatus,
+                gfwBlockScope: row.gfwBlockScope,
+                remediationHint: row.remediationHint,
                 consecutiveAbnormalRounds: row.consecutiveAbnormalRounds,
                 consecutiveHealthyRounds: row.consecutiveHealthyRounds,
                 lastBatchId: row.lastBatchId,
@@ -3374,6 +6690,8 @@ export async function handleFinalizeBatch(
             nodeId: nodePlanStates.nodeId,
             planId: nodePlanStates.planId,
             status: nodePlanStates.status,
+            gfwBlockScope: nodePlanStates.gfwBlockScope,
+            remediationHint: nodePlanStates.remediationHint,
             lastBatchId: nodePlanStates.lastBatchId,
             lastCheckedAt: nodePlanStates.lastCheckedAt,
             lastValidCheckAt: nodePlanStates.lastValidCheckAt,
@@ -3391,7 +6709,9 @@ export async function handleFinalizeBatch(
           const list = statesByNode.get(r.nodeId) ?? [];
           list.push({
             planId: r.planId,
-            status: r.status as NodePlanStateRow['status'],
+            status: normalizeNodeStatus(r.status),
+            gfwBlockScope: normalizeGfwBlockScope(r.gfwBlockScope),
+            remediationHint: r.remediationHint ?? null,
             lastBatchId: r.lastBatchId,
             lastCheckedAt: r.lastCheckedAt,
             lastValidCheckAt: r.lastValidCheckAt,
@@ -3411,6 +6731,8 @@ export async function handleFinalizeBatch(
           .values({
             nodeId,
             status: rolled.status,
+            gfwBlockScope: rolled.gfwBlockScope,
+            remediationHint: rolled.remediationHint,
             sourcePlanId: rolled.sourcePlanId,
             lastBatchId: rolled.lastBatchId,
             lastCheckedAt: rolled.lastCheckedAt,
@@ -3424,6 +6746,8 @@ export async function handleFinalizeBatch(
             target: nodeCurrentStates.nodeId,
             set: {
               status: rolled.status,
+              gfwBlockScope: rolled.gfwBlockScope,
+              remediationHint: rolled.remediationHint,
               sourcePlanId: rolled.sourcePlanId,
               lastBatchId: rolled.lastBatchId,
               lastCheckedAt: rolled.lastCheckedAt,
@@ -3440,6 +6764,114 @@ export async function handleFinalizeBatch(
         const [first, ...rest] = stmtChunk;
         if (first) {
           await db.batch([first, ...rest]);
+        }
+      }
+    } else if (shouldLightUpManualCurrentState && manualCurrentStateCandidates.length > 0) {
+      // Spec §7.1.3: For manual_node diagnostics (mutateHysteresis = 0), keep node_plan_states untouched,
+      // but light up node_current_states (sourcePlanId = null) for enabled active nodes that currently
+      // have NO node_current_states row (unchecked) or whose existing row has sourcePlanId IS NULL.
+      const candidateIds = [...new Set(manualCurrentStateCandidates.map((c) => c.nodeId))];
+      const enabledActiveNodeIds = new Set<string>();
+      for (const chunk of chunkArray(candidateIds, D1_IN_CHUNK_SIZE)) {
+        const activeRows = await db
+          .select({ id: nodes.id })
+          .from(nodes)
+          .where(
+            and(
+              inArray(nodes.id, chunk),
+              eq(nodes.enabled, 1),
+              eq(nodes.sourceStatus, 'active'),
+            ),
+          )
+          .all();
+        for (const r of activeRows) {
+          enabledActiveNodeIds.add(r.id);
+        }
+      }
+
+      if (enabledActiveNodeIds.size > 0) {
+        const existingCurByNodeId = new Map<string, typeof nodeCurrentStates.$inferSelect>();
+        const activeIdList = [...enabledActiveNodeIds];
+        for (const chunk of chunkArray(activeIdList, D1_IN_CHUNK_SIZE)) {
+          const curRows = await db
+            .select()
+            .from(nodeCurrentStates)
+            .where(inArray(nodeCurrentStates.nodeId, chunk))
+            .all();
+          for (const r of curRows) {
+            existingCurByNodeId.set(r.nodeId, r);
+          }
+        }
+
+        const manualUpsertStmts = [];
+        for (const item of manualCurrentStateCandidates) {
+          if (!enabledActiveNodeIds.has(item.nodeId)) {
+            continue;
+          }
+          const existingCur = existingCurByNodeId.get(item.nodeId);
+          if (existingCur && existingCur.sourcePlanId !== null) {
+            // Preserve plan-owned node_current_states row completely
+            continue;
+          }
+
+          if (!existingCur) {
+            manualUpsertStmts.push(
+              db
+                .insert(nodeCurrentStates)
+                .values({
+                  nodeId: item.nodeId,
+                  status: item.status,
+                  gfwBlockScope: item.gfwBlockScope,
+                  remediationHint: item.remediationHint,
+                  sourcePlanId: null,
+                  lastBatchId: batch.id,
+                  lastCheckedAt: nowMs,
+                  lastValidCheckAt: item.isValidCheck ? nowMs : null,
+                  lastStatusChangedAt: nowMs,
+                  ruleVersion: item.ruleVersion,
+                  explanationText: item.explanationText,
+                  evidenceSummaryJson: item.evidenceSummaryJson,
+                })
+                .onConflictDoNothing(),
+            );
+          } else {
+            const prevStatus = normalizeNodeStatus(existingCur.status);
+            manualUpsertStmts.push(
+              db
+                .update(nodeCurrentStates)
+                .set({
+                  status: item.status,
+                  gfwBlockScope: item.gfwBlockScope,
+                  remediationHint: item.remediationHint,
+                  sourcePlanId: null,
+                  lastBatchId: batch.id,
+                  lastCheckedAt: nowMs,
+                  lastValidCheckAt: item.isValidCheck
+                    ? nowMs
+                    : (existingCur.lastValidCheckAt ?? null),
+                  lastStatusChangedAt:
+                    prevStatus !== item.status
+                      ? nowMs
+                      : (existingCur.lastStatusChangedAt ?? nowMs),
+                  ruleVersion: item.ruleVersion,
+                  explanationText: item.explanationText,
+                  evidenceSummaryJson: item.evidenceSummaryJson,
+                })
+                .where(
+                  and(
+                    eq(nodeCurrentStates.nodeId, item.nodeId),
+                    isNull(nodeCurrentStates.sourcePlanId),
+                  ),
+                ),
+            );
+          }
+        }
+
+        for (const stmtChunk of chunkArray(manualUpsertStmts, 50)) {
+          const [first, ...rest] = stmtChunk;
+          if (first) {
+            await db.batch([first, ...rest]);
+          }
         }
       }
     }
@@ -3609,8 +7041,8 @@ async function loadLatestPriorSummaries(
   currentBatchId: string,
   effectivePlanId: string | null,
   requireMutateHysteresis: boolean,
-): Promise<Map<string, { status: string; createdAt: number }>> {
-  const result = new Map<string, { status: string; createdAt: number }>();
+): Promise<Map<string, { status: string; gfwBlockScope: string; createdAt: number }>> {
+  const result = new Map<string, { status: string; gfwBlockScope: string; createdAt: number }>();
   if (nodeTargets.length === 0) {
     return result;
   }
@@ -3630,6 +7062,7 @@ async function loadLatestPriorSummaries(
         SELECT
           nbs.node_id AS node_id,
           nbs.status AS status,
+          nbs.gfw_block_scope AS gfw_block_scope,
           nbs.created_at AS created_at
         FROM target_nodes tn
         JOIN node_batch_summaries nbs
@@ -3653,6 +7086,7 @@ async function loadLatestPriorSummaries(
         SELECT
           nbs.node_id AS node_id,
           nbs.status AS status,
+          nbs.gfw_block_scope AS gfw_block_scope,
           nbs.created_at AS created_at
         FROM target_nodes tn
         JOIN node_batch_summaries nbs
@@ -3674,6 +7108,7 @@ async function loadLatestPriorSummaries(
         SELECT
           nbs.node_id AS node_id,
           nbs.status AS status,
+          nbs.gfw_block_scope AS gfw_block_scope,
           nbs.created_at AS created_at
         FROM target_nodes tn
         JOIN node_batch_summaries nbs
@@ -3693,10 +7128,14 @@ async function loadLatestPriorSummaries(
     const queryResult = await d1
       .prepare(query)
       .bind(...params)
-      .all<{ node_id: string; status: string; created_at: number }>();
+      .all<{ node_id: string; status: string; gfw_block_scope: string | null; created_at: number }>();
 
     for (const row of queryResult.results ?? []) {
-      result.set(row.node_id, { status: row.status, createdAt: row.created_at });
+      result.set(row.node_id, {
+        status: row.status,
+        gfwBlockScope: row.gfw_block_scope ?? 'none',
+        createdAt: row.created_at,
+      });
     }
   }
 
@@ -3831,6 +7270,7 @@ export async function handleNotifyMessage(
       nodeName: nodes.name,
       nodeHost: nodes.host,
       nodePort: nodes.port,
+      nodeDetectedIpProtocol: nodes.detectedIpProtocol,
     })
     .from(nodeBatchSummaries)
     .leftJoin(nodes, eq(nodes.id, nodeBatchSummaries.nodeId))
@@ -3878,6 +7318,32 @@ export async function handleNotifyMessage(
     const statusChanged =
       prevStatus !== null ? status !== prevStatus : isAbnormalNodeStatus(status);
     const snapNode = snapshotNodeById.get(row.summary.nodeId);
+    const gfwBlockScope = maskGfwBlockScopeForStatus(status, row.summary.gfwBlockScope);
+    const prevGfwBlockScope = priorEntry
+      ? maskGfwBlockScopeForStatus(prevStatus, priorEntry.gfwBlockScope)
+      : null;
+    const remediationHint = maskRemediationHintForStatus(status, row.summary.remediationHint);
+    const blockScopeEscalationKind = resolveBlockScopeEscalationKind({
+      status,
+      prevStatus,
+      gfwBlockScope,
+      prevGfwBlockScope,
+    });
+
+    const parsedIpProto = IpProtocolSchema.safeParse(
+      row.nodeDetectedIpProtocol ?? snapNode?.detectedIpProtocol,
+    );
+    const ipProtocol: IpProtocol | null = parsedIpProto.success ? parsedIpProto.data : null;
+
+    let cnLatencySummary: string | null = null;
+    if (row.summary.evidenceSummaryJson) {
+      try {
+        const parsedEvidence = normalizeEvidenceSummary(JSON.parse(row.summary.evidenceSummaryJson));
+        cnLatencySummary = formatCnLatencySummary(parsedEvidence);
+      } catch {
+        cnLatencySummary = null;
+      }
+    }
 
     batchResults.push({
       nodeId: row.summary.nodeId,
@@ -3887,6 +7353,12 @@ export async function handleNotifyMessage(
       status,
       prevStatus,
       statusChanged,
+      gfwBlockScope,
+      prevGfwBlockScope,
+      remediationHint,
+      ipProtocol,
+      blockScopeEscalationKind,
+      cnLatencySummary,
       explanationText: row.summary.explanationText,
       cnTcpSuccessRate: row.summary.cnTcpSuccessRate,
       overseasTcpSuccessRate: row.summary.overseasTcpSuccessRate,
@@ -4192,6 +7664,9 @@ export async function dispatchQueueMessage(
       return;
     case 'queue_notify':
       await handleNotifyMessage(env, payload, opts);
+      return;
+    case 'queue_dns_refresh':
+      await handleDnsRefresh(env, payload, opts);
       return;
   }
 }

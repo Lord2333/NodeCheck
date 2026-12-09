@@ -1,4 +1,4 @@
-import { ProbeGroupSchema } from '@nodecheck/shared';
+import { Ipv6ModeSchema, ProbeGroupSchema } from '@nodecheck/shared';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/client';
 import { probeCatalogCache, providerAccounts, selfHostedAgents } from '../db/schema';
@@ -19,6 +19,7 @@ import {
   type TcpTestFieldMapper,
 } from './tcptest';
 import {
+  type Ipv6Mode,
   type PauseReason,
   type ProbeGroup,
   type ProbeProviderAdapter,
@@ -231,6 +232,108 @@ export function extractBtProbeDefaultNodeIds(config: Record<string, unknown>): s
   return out;
 }
 
+export function extractProviderIpv6Mode(
+  config: Record<string, unknown>,
+  providerType: ProviderType | string,
+): Ipv6Mode {
+  const parsed = Ipv6ModeSchema.safeParse(config.ipv6Mode);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  if (providerType === 'globalping' || providerType === 'self_hosted') {
+    return 'native_param';
+  }
+  if (config.supportsIpv6 === true) {
+    return 'native_param';
+  }
+  return 'disabled';
+}
+
+export function extractProviderIpv6SupportedProbeCodes(
+  config: Record<string, unknown>,
+  providerType: ProviderType | string,
+): string[] {
+  if (!Array.isArray(config.ipv6SupportedProbeCodes)) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of config.ipv6SupportedProbeCodes) {
+    const rawStr =
+      typeof entry === 'number' && Number.isSafeInteger(entry)
+        ? String(entry)
+        : typeof entry === 'string'
+          ? entry.trim()
+          : '';
+    if (!rawStr) continue;
+    const normalized =
+      providerType === 'bt_probe' && rawStr.toLowerCase().startsWith('bt:')
+        ? rawStr.slice(3).trim()
+        : providerType === 'tcptest' && rawStr.toLowerCase().startsWith('tcpt:')
+          ? rawStr.slice(5).trim()
+          : rawStr;
+    if (!normalized) continue;
+    if (providerType === 'bt_probe' && !/^-?[1-9]\d*$/.test(normalized)) {
+      continue;
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+async function loadCachedProbesForAccount(
+  db: AppDb,
+  accountId: string,
+): Promise<
+  Array<{
+    probeCode: string;
+    displayName: string;
+    probeGroup: ProbeGroup;
+    supportsIpv6: boolean;
+    online: boolean;
+  }> | undefined
+> {
+  const rows = await db
+    .select({
+      probeCode: probeCatalogCache.probeCode,
+      displayName: probeCatalogCache.displayName,
+      probeGroup: probeCatalogCache.probeGroup,
+      supportsIpv6: probeCatalogCache.supportsIpv6,
+      online: probeCatalogCache.online,
+    })
+    .from(probeCatalogCache)
+    .where(eq(probeCatalogCache.providerAccountId, accountId))
+    .all();
+
+  if (rows.length === 0) {
+    return undefined;
+  }
+
+  const cachedProbes: Array<{
+    probeCode: string;
+    displayName: string;
+    probeGroup: ProbeGroup;
+    supportsIpv6: boolean;
+    online: boolean;
+  }> = [];
+  for (const row of rows) {
+    const parsedGroup = ProbeGroupSchema.safeParse(row.probeGroup);
+    if (parsedGroup.success) {
+      cachedProbes.push({
+        probeCode: row.probeCode,
+        displayName: row.displayName,
+        probeGroup: parsedGroup.data,
+        supportsIpv6: row.supportsIpv6 === 1,
+        online: row.online !== 0,
+      });
+    }
+  }
+  return cachedProbes.length > 0 ? cachedProbes : undefined;
+}
+
 providerFactories.set('bt_probe', async ({ account, config, credentials, deps }) => {
   const apiKey = extractBtProbeApiKey(credentials);
   const baseUrl =
@@ -238,33 +341,13 @@ providerFactories.set('bt_probe', async ({ account, config, credentials, deps })
       ? config.baseUrl.trim()
       : undefined;
   const defaultProbeCodes = extractBtProbeDefaultNodeIds(config);
+  const ipv6Mode = extractProviderIpv6Mode(config, 'bt_probe');
+  const ipv6SupportedProbeCodes = extractProviderIpv6SupportedProbeCodes(config, 'bt_probe');
 
-  let cachedProbes: Array<{ probeCode: string; probeGroup: ProbeGroup; online: boolean }> | undefined;
-  if (deps.db && defaultProbeCodes.length === 0) {
-    const rows = await deps.db
-      .select({
-        probeCode: probeCatalogCache.probeCode,
-        probeGroup: probeCatalogCache.probeGroup,
-        online: probeCatalogCache.online,
-      })
-      .from(probeCatalogCache)
-      .where(eq(probeCatalogCache.providerAccountId, account.id))
-      .all();
-
-    if (rows.length > 0) {
-      cachedProbes = [];
-      for (const row of rows) {
-        const parsedGroup = ProbeGroupSchema.safeParse(row.probeGroup);
-        if (parsedGroup.success) {
-          cachedProbes.push({
-            probeCode: row.probeCode,
-            probeGroup: parsedGroup.data,
-            online: row.online !== 0,
-          });
-        }
-      }
-    }
-  }
+  const cachedProbes =
+    deps.db && (defaultProbeCodes.length === 0 || ipv6Mode !== 'disabled')
+      ? await loadCachedProbesForAccount(deps.db, account.id)
+      : undefined;
 
   return new BtProbeAdapter({
     apiKey,
@@ -276,6 +359,9 @@ providerFactories.set('bt_probe', async ({ account, config, credentials, deps })
     supportsCustomSniTls:
       typeof config.supportsCustomSniTls === 'boolean' ? config.supportsCustomSniTls : undefined,
     supportsIpv6: typeof config.supportsIpv6 === 'boolean' ? config.supportsIpv6 : undefined,
+    ipv6Mode,
+    ipv6SupportedProbeCodes:
+      ipv6SupportedProbeCodes.length > 0 ? ipv6SupportedProbeCodes : undefined,
     returnsConnectedIp:
       typeof config.returnsConnectedIp === 'boolean' ? config.returnsConnectedIp : undefined,
     resultTtlSec: typeof config.resultTtlSec === 'number' ? config.resultTtlSec : undefined,
@@ -295,11 +381,17 @@ providerFactories.set('bt_probe', async ({ account, config, credentials, deps })
   });
 });
 
-providerFactories.set('tcptest', ({ config, credentials, deps }) => {
+providerFactories.set('tcptest', async ({ account, config, credentials, deps }) => {
   const apiKey = extractBtProbeApiKey(credentials);
   const baseUrl =
     typeof config.baseUrl === 'string' && config.baseUrl.trim().length > 0
       ? config.baseUrl.trim()
+      : undefined;
+  const ipv6Mode = extractProviderIpv6Mode(config, 'tcptest');
+  const ipv6SupportedProbeCodes = extractProviderIpv6SupportedProbeCodes(config, 'tcptest');
+  const cachedProbes =
+    deps.db && ipv6Mode !== 'disabled'
+      ? await loadCachedProbesForAccount(deps.db, account.id)
       : undefined;
 
   return new TcpTestAdapter({
@@ -312,6 +404,9 @@ providerFactories.set('tcptest', ({ config, credentials, deps }) => {
     supportsCustomSniTls:
       typeof config.supportsCustomSniTls === 'boolean' ? config.supportsCustomSniTls : undefined,
     supportsIpv6: typeof config.supportsIpv6 === 'boolean' ? config.supportsIpv6 : undefined,
+    ipv6Mode,
+    ipv6SupportedProbeCodes:
+      ipv6SupportedProbeCodes.length > 0 ? ipv6SupportedProbeCodes : undefined,
     returnsConnectedIp:
       typeof config.returnsConnectedIp === 'boolean' ? config.returnsConnectedIp : undefined,
     resultTtlSec: typeof config.resultTtlSec === 'number' ? config.resultTtlSec : undefined,
@@ -324,6 +419,7 @@ providerFactories.set('tcptest', ({ config, credentials, deps }) => {
     mapper: isPlainObject(config.mapper)
       ? (config.mapper as Partial<TcpTestFieldMapper>)
       : undefined,
+    cachedProbes,
     fetchImpl: deps.fetchImpl,
     logger: deps.logger,
   });

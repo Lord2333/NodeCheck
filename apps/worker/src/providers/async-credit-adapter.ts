@@ -1,3 +1,4 @@
+import { Ipv6ModeSchema, isValidIpv6, normalizeHost } from '@nodecheck/shared';
 import { type Logger, REDACTED, redactSensitive } from '../security/redact';
 import {
   SsrfBlockedError,
@@ -7,6 +8,7 @@ import {
 import {
   type AdapterContext,
   type CheckType,
+  type Ipv6Mode,
   type NormalizedObservation,
   type ObservationErrorClass,
   type PollCheckResult,
@@ -199,7 +201,9 @@ export const DEFAULT_ASYNC_CREDIT_FIELD_MAPPER: Readonly<AsyncCreditFieldMapper>
 
 export interface CachedProbeSummary {
   probeCode: string;
+  displayName?: string;
   probeGroup: ProbeGroup;
+  supportsIpv6?: boolean;
   online?: boolean;
 }
 
@@ -209,6 +213,8 @@ export interface AsyncCreditAdapterOptions {
   supportsIdempotencyKey?: boolean;
   supportsCustomSniTls?: boolean;
   supportsIpv6?: boolean;
+  ipv6Mode?: Ipv6Mode;
+  ipv6SupportedProbeCodes?: ReadonlyArray<string>;
   returnsConnectedIp?: boolean;
   resultTtlSec?: number;
   recommendedMinPollSec?: number;
@@ -1084,7 +1090,9 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
   readonly #baseUrl: string;
   readonly #supportsIdempotencyKey: boolean;
   readonly #supportsCustomSniTls: boolean;
-  readonly #supportsIpv6: boolean;
+  readonly #ipv6Mode: Ipv6Mode;
+  readonly #ipv6SupportedProbeCodes: readonly string[];
+  readonly #ipv6SupportedProbeCodeSet: ReadonlySet<string>;
   readonly #returnsConnectedIp: boolean;
   readonly #resultTtlSec: number;
   readonly #recommendedMinPollSec: number;
@@ -1119,7 +1127,12 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
         ? options.supportsIdempotencyKey === true
         : spec.defaultSupportsIdempotencyKey === true;
     this.#supportsCustomSniTls = options.supportsCustomSniTls === true;
-    this.#supportsIpv6 = options.supportsIpv6 === true;
+    const parsedIpv6Mode = Ipv6ModeSchema.safeParse(options.ipv6Mode);
+    this.#ipv6Mode = parsedIpv6Mode.success
+      ? parsedIpv6Mode.data
+      : options.supportsIpv6 === true
+        ? 'native_param'
+        : 'disabled';
     this.#returnsConnectedIp =
       options.returnsConnectedIp !== undefined
         ? options.returnsConnectedIp === true
@@ -1161,22 +1174,59 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
           ),
         )
       : [];
+    this.#ipv6SupportedProbeCodes = Array.isArray(options.ipv6SupportedProbeCodes)
+      ? Array.from(
+          new Set(
+            options.ipv6SupportedProbeCodes
+              .map((code) => this.#normalizeProbeCodeForQuery(String(code)))
+              .filter((code) => code.length > 0),
+          ),
+        )
+      : [];
+    this.#ipv6SupportedProbeCodeSet = new Set(this.#ipv6SupportedProbeCodes);
     this.#cachedProbes = Array.isArray(options.cachedProbes)
       ? options.cachedProbes.map((p) => ({
           probeCode: p.probeCode,
+          ...(p.displayName !== undefined ? { displayName: p.displayName } : {}),
           probeGroup: p.probeGroup,
+          ...(p.supportsIpv6 !== undefined ? { supportsIpv6: p.supportsIpv6 } : {}),
           online: p.online,
         }))
       : [];
   }
 
+  #hasAnyIpv6CapableProbe(): boolean {
+    const requireNumeric = this.#endpoints.submitStyle === 'query_per_type';
+    for (const code of this.#ipv6SupportedProbeCodes) {
+      if (!requireNumeric || this.#isValidQueryNodeId(code)) {
+        return true;
+      }
+    }
+    for (const p of this.#cachedProbes) {
+      if (p.online === false || p.supportsIpv6 !== true) {
+        continue;
+      }
+      const normalized = this.#normalizeProbeCodeForQuery(p.probeCode);
+      if (normalized.length > 0 && (!requireNumeric || this.#isValidQueryNodeId(normalized))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   getCapabilities(): ProviderCapabilities {
+    const effectiveSupportsIpv6 =
+      this.#ipv6Mode === 'native_param'
+        ? true
+        : this.#ipv6Mode === 'literal_pass_through'
+          ? this.#hasAnyIpv6CapableProbe()
+          : false;
     return {
       supportsTcpPing: true,
       supportsIcmpPing: true,
       supportsDns: true,
       supportsCustomSniTls: this.#supportsCustomSniTls,
-      supportsIpv6: this.#supportsIpv6,
+      supportsIpv6: effectiveSupportsIpv6,
       returnsConnectedIp: this.#returnsConnectedIp,
       supportsIdempotencyKey: this.#supportsIdempotencyKey,
       billingModel: 'per_probe_credit',
@@ -1417,7 +1467,9 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
         for (const p of catalog) {
           merged.set(p.probeCode, {
             probeCode: p.probeCode,
+            displayName: p.displayName,
             probeGroup: p.probeGroup,
+            supportsIpv6: p.supportsIpv6,
             online: p.online,
           });
         }
@@ -1425,7 +1477,9 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
       } else {
         this.#cachedProbes = catalog.map((p) => ({
           probeCode: p.probeCode,
+          displayName: p.displayName,
           probeGroup: p.probeGroup,
+          supportsIpv6: p.supportsIpv6,
           online: p.online,
         }));
       }
@@ -1642,6 +1696,130 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
     return pick.selectedIds;
   }
 
+  #resolveIpv6LiteralTarget(req: SubmitCheckRequest): string | null {
+    if (typeof req.resolvedTargetIp === 'string' && req.resolvedTargetIp.trim().length > 0) {
+      const normalized = normalizeHost(req.resolvedTargetIp);
+      if (isValidIpv6(normalized)) {
+        return normalized;
+      }
+    }
+    const normalizedHost = normalizeHost(req.targetHost);
+    if (isValidIpv6(normalizedHost)) {
+      return normalizedHost;
+    }
+    return null;
+  }
+
+  #resolveIpv6ProbeCodes(selection: ProbeSelection, requireNumeric: boolean): string[] {
+    const validExplicitCodes = this.#ipv6SupportedProbeCodes.filter(
+      (code) => !requireNumeric || this.#isValidQueryNodeId(code),
+    );
+    const cachedIpv6Entries = this.#cachedProbes
+      .filter((p) => p.online !== false)
+      .map((p) => ({
+        probeGroup: p.probeGroup,
+        code: this.#normalizeProbeCodeForQuery(p.probeCode),
+        explicitlyCapable:
+          p.supportsIpv6 === true ||
+          this.#ipv6SupportedProbeCodeSet.has(this.#normalizeProbeCodeForQuery(p.probeCode)),
+      }))
+      .filter(
+        (p) =>
+          p.explicitlyCapable &&
+          p.code.length > 0 &&
+          (!requireNumeric || this.#isValidQueryNodeId(p.code)),
+      );
+
+    const ipv6CapableSet = new Set<string>(validExplicitCodes);
+    for (const entry of cachedIpv6Entries) {
+      ipv6CapableSet.add(entry.code);
+    }
+
+    if (ipv6CapableSet.size === 0) {
+      throw new ProviderError(
+        'PROBE_UNAVAILABLE',
+        `${this.#displayName} has no IPv6-capable probes configured (configure ipv6SupportedProbeCodes or sync IPv6-marked probes)`,
+        { providerType: this.type },
+      );
+    }
+
+    if (selection.probeCodes && selection.probeCodes.length > 0) {
+      const matched = Array.from(
+        new Set(
+          selection.probeCodes
+            .map((code) => this.#normalizeProbeCodeForQuery(code))
+            .filter((code) => code.length > 0 && ipv6CapableSet.has(code)),
+        ),
+      );
+      if (matched.length === 0) {
+        throw new ProviderError(
+          'PROBE_UNAVAILABLE',
+          `${this.#displayName} requested probeCodes do not include any IPv6-capable probe`,
+          { providerType: this.type },
+        );
+      }
+      return matched;
+    }
+
+    const limitPerGroup = Math.min(20, Math.max(1, Math.trunc(selection.limitPerGroup ?? 1)));
+    const uniqueGroups = Array.from(new Set(selection.groups ?? []));
+
+    if (this.#cachedProbes.length > 0) {
+      const selected: string[] = [];
+      const seen = new Set<string>();
+      const groupsToUse: ProbeGroup[] =
+        uniqueGroups.length > 0
+          ? uniqueGroups
+          : Array.from(new Set(cachedIpv6Entries.map((e) => e.probeGroup)));
+
+      for (const group of groupsToUse) {
+        const candidates = cachedIpv6Entries
+          .filter((e) => e.probeGroup === group)
+          .map((e) => e.code)
+          .sort((a, b) => {
+            const numA = Number(a);
+            const numB = Number(b);
+            if (Number.isFinite(numA) && Number.isFinite(numB)) {
+              return Math.abs(numA) - Math.abs(numB);
+            }
+            return a.localeCompare(b);
+          });
+        let picked = 0;
+        for (const code of candidates) {
+          if (seen.has(code)) {
+            continue;
+          }
+          seen.add(code);
+          selected.push(code);
+          picked += 1;
+          if (picked >= limitPerGroup) {
+            break;
+          }
+        }
+      }
+
+      if (selected.length === 0) {
+        throw new ProviderError(
+          'PROBE_UNAVAILABLE',
+          `${this.#displayName} has no online IPv6-capable probes matching groups: ${groupsToUse.join(', ') || 'any'}`,
+          { providerType: this.type },
+        );
+      }
+      return selected;
+    }
+
+    if (validExplicitCodes.length === 0) {
+      throw new ProviderError(
+        'PROBE_UNAVAILABLE',
+        `${this.#displayName} has no valid IPv6 probe codes configured`,
+        { providerType: this.type },
+      );
+    }
+
+    const maxTotal = limitPerGroup * Math.max(1, uniqueGroups.length);
+    return validExplicitCodes.slice(0, maxTotal);
+  }
+
   async submitCheck(ctx: AdapterContext, req: SubmitCheckRequest): Promise<SubmitCheckResult> {
     const targetHost = req.targetHost.trim();
     if (!targetHost) {
@@ -1696,14 +1874,61 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
       }
     }
 
-    const resolvedIpVersion = req.ipVersion ?? req.probeSelection.ipVersion;
+    const resolvedIpVersion =
+      req.ipVersion === 4 || req.ipVersion === 6
+        ? req.ipVersion
+        : req.probeSelection.ipVersion;
     const explicitIpVersion =
       resolvedIpVersion === 4 || resolvedIpVersion === 6 ? resolvedIpVersion : undefined;
     const trimmedIdem = req.idempotencyKey.trim();
 
+    let effectiveTargetHost = targetHost;
+    let forcedIpv6ProbeCodes: string[] | null = null;
+
+    if (explicitIpVersion === 6 && req.checkType !== 'dns') {
+      if (this.#ipv6Mode === 'disabled') {
+        throw new ProviderError(
+          'PROBE_UNAVAILABLE',
+          `${this.#displayName} does not support IPv6 probing (ipv6Mode=disabled)`,
+          { providerType: this.type },
+        );
+      }
+      if (this.#ipv6Mode === 'literal_pass_through') {
+        const literalIpv6 = this.#resolveIpv6LiteralTarget(req);
+        if (!literalIpv6) {
+          throw new ProviderError(
+            'PROBE_UNAVAILABLE',
+            `${this.#displayName} literal_pass_through requires a valid IPv6 literal target or DoH resolvedTargetIp`,
+            { providerType: this.type },
+          );
+        }
+        if (req.checkType === 'tls_sni' && this.#endpoints.submitStyle === 'query_per_type') {
+          throw new ProviderError(
+            'PROBE_UNAVAILABLE',
+            `${this.#displayName} SSL check does not support IPv6 literal pass-through`,
+            { providerType: this.type },
+          );
+        }
+        forcedIpv6ProbeCodes = this.#resolveIpv6ProbeCodes(
+          req.probeSelection,
+          this.#endpoints.submitStyle === 'query_per_type',
+        );
+        effectiveTargetHost = literalIpv6;
+      } else if (
+        this.#ipv6Mode === 'native_param' &&
+        (this.#ipv6SupportedProbeCodes.length > 0 ||
+          this.#cachedProbes.some((p) => p.online !== false && p.supportsIpv6 === true))
+      ) {
+        forcedIpv6ProbeCodes = this.#resolveIpv6ProbeCodes(
+          req.probeSelection,
+          this.#endpoints.submitStyle === 'query_per_type',
+        );
+      }
+    }
+
     if (this.#endpoints.submitStyle === 'query_per_type') {
       const apiType = this.#mapper.checkTypeValues[req.checkType];
-      if (req.checkType === 'tls_sni' && parseValidIp(targetHost) !== null) {
+      if (req.checkType === 'tls_sni' && parseValidIp(effectiveTargetHost) !== null) {
         throw new ProviderError(
           'PROBE_UNAVAILABLE',
           `${this.#displayName} SSL check requires a domain name (IP literals are not supported)`,
@@ -1713,11 +1938,10 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
 
       let resolvedNodeIds: string[] = [];
       if (req.checkType !== 'tls_sni') {
-        resolvedNodeIds = await this.#resolveNodeIdsForQuerySubmit(
-          ctx,
-          req.probeSelection,
-          req.timeoutMs,
-        );
+        resolvedNodeIds =
+          forcedIpv6ProbeCodes !== null
+            ? forcedIpv6ProbeCodes
+            : await this.#resolveNodeIdsForQuerySubmit(ctx, req.probeSelection, req.timeoutMs);
       }
 
       // Format `node_ids` with literal commas (e.g. `node_ids=1,5,-840`) to match t.bt.cn docs verbatim
@@ -1725,7 +1949,7 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
       if (resolvedNodeIds.length > 0) {
         queryParts.push(`node_ids=${resolvedNodeIds.map(encodeURIComponent).join(',')}`);
       }
-      queryParts.push(`host=${encodeURIComponent(targetHost)}`);
+      queryParts.push(`host=${encodeURIComponent(effectiveTargetHost)}`);
       if (req.checkType === 'tcping' && req.targetPort !== undefined) {
         queryParts.push(`port=${encodeURIComponent(String(req.targetPort))}`);
       } else if (req.checkType === 'dns') {
@@ -1789,14 +2013,18 @@ export class AsyncCreditProviderAdapter<TType extends ProviderType>
       };
     }
 
+    const effectiveSelection: ProbeSelection =
+      forcedIpv6ProbeCodes !== null
+        ? { ...req.probeSelection, probeCodes: forcedIpv6ProbeCodes }
+        : req.probeSelection;
     const { fields: selectionFields, requestedProbes } = buildProbeSelectionPayload(
-      req.probeSelection,
+      effectiveSelection,
       this.#mapper,
     );
 
     const payload: Record<string, unknown> = {
       [this.#mapper.checkTypeField]: this.#mapper.checkTypeValues[req.checkType],
-      [this.#mapper.targetField]: targetHost,
+      [this.#mapper.targetField]: effectiveTargetHost,
       ...selectionFields,
     };
 

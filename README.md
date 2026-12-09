@@ -1,6 +1,10 @@
-# NodeCheck
-
 <div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./img/logo-wordmark-white.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./img/logo-wordmark.png" />
+  <img src="./img/logo-wordmark.png" alt="NodeCheck" width="360" />
+</picture>
 
 **Zero-Cost-First Multi-Region Node Endpoint Monitoring & Diagnostics Platform on Cloudflare Workers**
 
@@ -41,15 +45,15 @@
 
 <!-- Changelog convention: Keep detailed bullets ONLY for the Latest release. When adding a new release, condense the previous Latest release into a single sentence under "Previous Updates". -->
 
-### Latest Update — `v1.0.0` (2026-12-08)
+### Latest Update — `v1.0.1` (2026-12-09)
 
-- **Full-Stack Cloudflare Workers Production Release**: Shipped the complete single-Worker platform (`apps/worker` + `apps/web` Static Assets + `@nodecheck/shared` + Go `packages/probe-agent`) backed by a 23-table D1 schema and chunked Queues (`CHECK_QUEUE` + `CHECK_DLQ`).
-- **Multi-Provider & Verdict Engine**: Completed Globalping, Self-Hosted Go Fleet, BtProbe (`宝塔拨测`), and TCPTest adapters, deterministic 6-state verdict engine (`v1.0`) with regional control isolation, IPv4/IPv6 split, and per-plan hysteresis.
-- **Web Console & Zero-Cost Controls**: Delivered all 6 pages plus browser-local credential-stripping import drawer, node evidence drawer, visual IANA Cron editor, safe DLQ replay, and real-time Dual-Dimension Cost & Quota Calculator.
-- **Operations & Security**: Added 9 notification channels with 3D policies, optional R2 observation archival, Cloudflare Access RS256 JWKS verification, external `CRON_SECRET` webhook fallback, and 45 passing automated tests (43 Vitest + 2 Go).
+- **Probe Providers Verified**: Completed live debugging and integration for both Globalping and BtProbe (`宝塔拨测`); both are now running smoothly.
+- **Project Logo**: After half an hour of relentless iteration, designed the official NodeCheck project logo and added it to the README header.
+- **UI Bug Fixes**: Squashed various minor display bugs across the console.
 
 ### Previous Updates
 
+- **`v1.0.0` (2026-12-08)**: Shipped the initial full-stack single-Worker release featuring the 23-table D1 schema, chunked Queues, 4 probe adapters + Go agent, deterministic 6-state verdict engine, 9-channel 3D notifications, Cost & Quota Calculator, and Cloudflare Access JWT.
 - **`v0.2.0` (2026-12-07)**: Finalized the Workers Free-first Plan B architecture (`V0.2.md`) after Builder Check review and broke implementation into 4 milestones / 14 TDD tasks.
 - **`v0.1.0` (2026-12-06)**: Established NodeCheck's initial concept around credential-free endpoint monitoring, three-object probing, 6-state verdicts, and multi-channel alerting (`V0.1.md`).
 

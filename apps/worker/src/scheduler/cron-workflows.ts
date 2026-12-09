@@ -1,4 +1,4 @@
-import { estimateSystemCost, type NodeStatus } from '@nodecheck/shared';
+import { estimateSystemCost, normalizeNodeStatus } from '@nodecheck/shared';
 import { and, asc, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import { buildLiveCostEstimateInput } from '../api/helpers';
 import type { AppDb } from '../db/client';
@@ -25,7 +25,11 @@ import {
   type SystemAlertInput,
 } from '../notifications/policy';
 import { formatUtcDate } from '../providers/registry';
-import { sanitizeErrorMessage } from '../queue/handlers';
+import {
+  enqueueDnsRefreshChunks,
+  isSubrequestLimitError,
+  sanitizeErrorMessage,
+} from '../queue/handlers';
 import { decryptSecret } from '../security/crypto';
 import { createLogger, type Logger } from '../security/redact';
 import { syncSubscription } from '../subscriptions/sync';
@@ -160,10 +164,13 @@ export async function runDueSubscriptionAutoSync(
 
   for (const sub of dueSubs) {
     try {
-      await syncSubscription(db, { APP_MASTER_KEY: env.APP_MASTER_KEY }, sub.id, {
+      const res = await syncSubscription(db, { APP_MASTER_KEY: env.APP_MASTER_KEY }, sub.id, {
         nowMs,
         fetchImpl: opts?.fetchImpl,
       });
+      if (env.CHECK_QUEUE && res.addedDomainTargets.length > 0) {
+        await enqueueDnsRefreshChunks(env.CHECK_QUEUE, res.addedDomainTargets);
+      }
       synced++;
     } catch (err) {
       const msg = sanitizeErrorMessage(err);
@@ -204,8 +211,9 @@ export async function runQuietHoursMorningDigests(
     return { sent, errors };
   }
 
+  let hitSubrequestLimit = false;
   for (const policy of policies) {
-    if (dispatchesUsed >= MAX_NOTIFICATION_DISPATCHES_PER_TICK) {
+    if (hitSubrequestLimit || dispatchesUsed >= MAX_NOTIFICATION_DISPATCHES_PER_TICK) {
       break;
     }
 
@@ -313,7 +321,9 @@ export async function runQuietHoursMorningDigests(
         nodeName: nodeRow?.name ?? log.nodeId ?? '未知节点',
         host: nodeRow?.host,
         port: nodeRow?.port,
-        status: (stateRow?.status as NodeStatus | undefined) ?? 'endpoint_unreachable',
+        status: stateRow?.status
+          ? normalizeNodeStatus(stateRow.status)
+          : 'endpoint_unreachable',
         explanationText: stateRow?.explanationText ?? null,
         suppressedAt: log.sentAt,
         morningDigestEligible: true,
@@ -359,6 +369,20 @@ export async function runQuietHoursMorningDigests(
           },
         );
 
+        if (!result.ok && result.errorCode === 'SUBREQUEST_LIMIT') {
+          hitSubrequestLimit = true;
+          const msg = sanitizeErrorMessage(
+            result.errorMessage ?? result.errorCode ?? 'Subrequest limit reached',
+          );
+          errors.push(`morning_digest(${policy.id}:${ch.id}): ${msg}`);
+          logger.warn('Morning digest deferred due to subrequest limit; will retry on next tick', {
+            policyId: policy.id,
+            channelId: ch.id,
+            error: msg,
+          });
+          break;
+        }
+
         await db.insert(notificationLogs).values({
           id: `nlog_${crypto.randomUUID()}`,
           batchId: digestBatchId,
@@ -380,6 +404,15 @@ export async function runQuietHoursMorningDigests(
       } catch (err) {
         const msg = sanitizeErrorMessage(err);
         errors.push(`morning_digest(${policy.id}:${ch.id}): ${msg}`);
+        if (isSubrequestLimitError(err)) {
+          hitSubrequestLimit = true;
+          logger.warn('Morning digest deferred due to subrequest limit; will retry on next tick', {
+            policyId: policy.id,
+            channelId: ch.id,
+            error: msg,
+          });
+          break;
+        }
         logger.warn('Morning digest delivery failed', {
           policyId: policy.id,
           channelId: ch.id,
@@ -415,10 +448,11 @@ export async function triggerSystemAlertOncePerUtcDay(
   incidentKey: string,
   nowMs: number,
   opts?: CronWorkflowsOptions,
-): Promise<{ sent: number; errors: string[] }> {
+): Promise<{ sent: number; errors: string[]; deferredDueToSubrequestLimit?: boolean }> {
   const logger = opts?.logger ?? defaultLogger;
   const errors: string[] = [];
   let sent = 0;
+  let deferredDueToSubrequestLimit = false;
 
   const policies = await db
     .select()
@@ -502,6 +536,20 @@ export async function triggerSystemAlertOncePerUtcDay(
         },
       );
 
+      if (!result.ok && result.errorCode === 'SUBREQUEST_LIMIT') {
+        deferredDueToSubrequestLimit = true;
+        const msg = sanitizeErrorMessage(
+          result.errorMessage ?? result.errorCode ?? 'Subrequest limit reached',
+        );
+        errors.push(`system_alert(${incidentKey}:${ch.id}): ${msg}`);
+        logger.warn('System alert deferred due to subrequest limit; will retry on next tick', {
+          incidentKey,
+          channelId: ch.id,
+          error: msg,
+        });
+        break;
+      }
+
       await db.insert(notificationLogs).values({
         id: `nlog_${crypto.randomUUID()}`,
         batchId: dedupBatchId,
@@ -523,6 +571,15 @@ export async function triggerSystemAlertOncePerUtcDay(
     } catch (err) {
       const msg = sanitizeErrorMessage(err);
       errors.push(`system_alert(${incidentKey}:${ch.id}): ${msg}`);
+      if (isSubrequestLimitError(err)) {
+        deferredDueToSubrequestLimit = true;
+        logger.warn('System alert deferred due to subrequest limit; will retry on next tick', {
+          incidentKey,
+          channelId: ch.id,
+          error: msg,
+        });
+        break;
+      }
       logger.warn('System alert delivery failed', {
         incidentKey,
         channelId: ch.id,
@@ -543,7 +600,9 @@ export async function triggerSystemAlertOncePerUtcDay(
     }
   }
 
-  return { sent, errors };
+  return deferredDueToSubrequestLimit
+    ? { sent, errors, deferredDueToSubrequestLimit: true }
+    : { sent, errors };
 }
 
 /**
@@ -583,6 +642,7 @@ export async function runSystemAlertChecks(
     )
     .all();
 
+  let hitSubrequestLimit = false;
   for (const prov of pausedProviders) {
     const isCircuit = prov.pauseReason === 'circuit_open';
     const res = await triggerSystemAlertOncePerUtcDay(
@@ -611,6 +671,14 @@ export async function runSystemAlertChecks(
     );
     sent += res.sent;
     errors.push(...res.errors);
+    if (res.deferredDueToSubrequestLimit) {
+      hitSubrequestLimit = true;
+      break;
+    }
+  }
+
+  if (hitSubrequestLimit) {
+    return { sent, errors };
   }
 
   // 2. Cloudflare Free quota warning (> 85%)

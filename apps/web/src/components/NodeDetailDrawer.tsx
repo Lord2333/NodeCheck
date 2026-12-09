@@ -14,6 +14,9 @@ import {
   formatNumber,
   formatPercent,
   getNodeStatusMeta,
+  GFW_BLOCK_SCOPE_META,
+  IP_PROTOCOL_META,
+  IP_PROTOCOL_SOURCE_LABELS,
   PROBE_GROUP_LABELS,
 } from '../lib/utils';
 import {
@@ -36,6 +39,12 @@ export interface NodeDetailDrawerProps {
 const PROBE_GROUPS: readonly ProbeGroup[] = ['cn_ct', 'cn_cu', 'cn_cm', 'overseas', 'other'];
 const ALL_CHECK_TYPES: readonly CheckType[] = ['tcping', 'icmp_ping', 'dns', 'tls_sni'];
 
+function parseAuxPortLabel(targetKey: string): string | null {
+  if (!targetKey.startsWith('aux:')) return null;
+  const match = /\|p:(\d+)/.exec(targetKey);
+  return match ? `辅助端口 :${match[1]}` : '辅助端口';
+}
+
 export function NodeDetailDrawer({
   nodeId,
   onClose,
@@ -46,6 +55,7 @@ export function NodeDetailDrawer({
   const [history, setHistory] = useState<NodeHistoryData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refreshingDns, setRefreshingDns] = useState(false);
 
   // Diagnostic check-now modal state (defaults: mutateHysteresis=false, sendNotifications=false)
   const [checkModalOpen, setCheckModalOpen] = useState(false);
@@ -137,6 +147,29 @@ export function NodeDetailDrawer({
     });
   };
 
+  const handleRefreshDns = async () => {
+    if (!nodeId) return;
+    setRefreshingDns(true);
+    setTriggerNotice(null);
+    try {
+      const res = await api.nodes.refreshDns(nodeId);
+      setTriggerNotice({
+        tone: res.dohOk ? 'success' : 'danger',
+        text: res.dohOk
+          ? `DNS 已刷新：识别协议 ${IP_PROTOCOL_META[res.detectedIpProtocol].label}（IPv4 ${res.dnsResolvedIpv4.length} 条 / IPv6 ${res.dnsResolvedIpv6.length} 条）。`
+          : `DNS 刷新失败：${res.dohError ?? 'DoH 查询异常'}`,
+      });
+      await loadData(nodeId);
+    } catch (err) {
+      setTriggerNotice({
+        tone: 'danger',
+        text: err instanceof ApiClientError ? err.message : '刷新 DNS 失败',
+      });
+    } finally {
+      setRefreshingDns(false);
+    }
+  };
+
   const handleRunDiagnostic = async () => {
     if (!nodeId) return;
     setTriggering(true);
@@ -191,6 +224,20 @@ export function NodeDetailDrawer({
     : detail?.probeCapability === 'udp_unsupported'
       ? getNodeStatusMeta('unsupported_protocol')
       : null;
+
+  const gfwScopeMeta =
+    detail?.currentState?.gfwBlockScope && detail.currentState.gfwBlockScope !== 'none'
+      ? GFW_BLOCK_SCOPE_META[detail.currentState.gfwBlockScope]
+      : null;
+  const primaryGfwScopeMeta =
+    detail?.currentState?.status === 'gfw_blocked' ? gfwScopeMeta : null;
+
+  const ipProtocolMeta = IP_PROTOCOL_META[detail?.detectedIpProtocol ?? 'unknown'] ?? IP_PROTOCOL_META.unknown;
+  const ipProtocolSourceLabel =
+    IP_PROTOCOL_SOURCE_LABELS[detail?.ipProtocolSource ?? 'unknown'] ?? '待识别';
+  const resolvedV4 = Array.isArray(detail?.dnsResolvedIpv4) ? detail.dnsResolvedIpv4 : [];
+  const resolvedV6 = Array.isArray(detail?.dnsResolvedIpv6) ? detail.dnsResolvedIpv6 : [];
+  const auxPorts = Array.isArray(detail?.auxDiagnosticPorts) ? detail.auxDiagnosticPorts : [];
 
   return (
     <>
@@ -249,20 +296,31 @@ export function NodeDetailDrawer({
               <AlertBanner tone={triggerNotice.tone}>{triggerNotice.text}</AlertBanner>
             ) : null}
 
+            {detail.currentState?.remediationHint ? (
+              <AlertBanner tone="warning" title={gfwScopeMeta ? `诊断修复建议（${gfwScopeMeta.label}）` : '诊断修复建议'}>
+                {detail.currentState.remediationHint}
+              </AlertBanner>
+            ) : null}
+
             {/* Verdict Summary Strip */}
             <div className="rounded-lg border border-[#E2E8F0] bg-slate-50/70 p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {statusMeta ? (
                     <span
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold ${statusMeta.badgeClass}`}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold ${primaryGfwScopeMeta ? primaryGfwScopeMeta.badgeClass : statusMeta.badgeClass}`}
                     >
-                      <span className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`} />
-                      {statusMeta.label}
+                      <span
+                        className={`h-2 w-2 rounded-full ${primaryGfwScopeMeta ? primaryGfwScopeMeta.dotClass : statusMeta.dotClass}`}
+                      />
+                      {primaryGfwScopeMeta ? primaryGfwScopeMeta.label : statusMeta.label}
                     </span>
                   ) : (
                     <Badge tone="neutral">尚未检测</Badge>
                   )}
+                  {!primaryGfwScopeMeta && gfwScopeMeta ? (
+                    <Badge tone="amber">{gfwScopeMeta.shortLabel}</Badge>
+                  ) : null}
                   <Badge tone="neutral">
                     规则版本：{detail.currentState?.ruleVersion ?? evidence?.ruleVersion ?? '—'}
                   </Badge>
@@ -281,6 +339,48 @@ export function NodeDetailDrawer({
                     ? '该节点为 UDP 协议（如 Hysteria2 / TUIC / WireGuard），当前探针体系仅支持 TCP/ICMP/DNS/TLS，状态固定为暂不支持。'
                     : '该节点尚未执行过巡检，可点击右下角「立即诊断检测」发起一次测试。')}
               </p>
+
+              {/* Compact IP Protocol & DoH DNS Cache Strip */}
+              <div className="rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-slate-500">IP 协议：</span>
+                    <Badge tone={ipProtocolMeta.tone}>{ipProtocolMeta.label}</Badge>
+                    <span className="text-[11px] text-slate-500">来源：{ipProtocolSourceLabel}</span>
+                    {detail.ipVersionOverride && detail.ipVersionOverride !== 'auto' ? (
+                      <Badge tone="amber">覆盖：{detail.ipVersionOverride}</Badge>
+                    ) : null}
+                    {auxPorts.length > 0 ? (
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        · 辅助端口：{auxPorts.join(', ')}
+                      </span>
+                    ) : null}
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={refreshingDns}
+                    onClick={() => void handleRefreshDns()}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${refreshingDns ? 'animate-spin' : ''}`} />
+                    {refreshingDns ? '刷新中...' : '刷新 DNS'}
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 font-mono-code">
+                  <span>A：{resolvedV4.length > 0 ? resolvedV4.join(', ') : '—'}</span>
+                  <span>AAAA：{resolvedV6.length > 0 ? resolvedV6.join(', ') : '—'}</span>
+                  {detail.dnsCheckedAt ? (
+                    <span className="font-sans text-slate-400 tabular-nums">
+                      DNS 检查：{formatDateTime(detail.dnsCheckedAt)}
+                    </span>
+                  ) : null}
+                </div>
+                {detail.dnsConflictWarning ? (
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                    {detail.dnsConflictWarning}
+                  </div>
+                ) : null}
+              </div>
 
               {evidence ? (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
@@ -550,6 +650,7 @@ export function NodeDetailDrawer({
                     <tbody className="divide-y divide-slate-100">
                       {latestObservations.map((obs) => {
                         const okObs = obs.success === true || obs.success === 1;
+                        const auxLabel = parseAuxPortLabel(obs.targetKey);
                         return (
                           <tr key={obs.id}>
                             <td className="px-2.5 py-1.5">
@@ -561,7 +662,14 @@ export function NodeDetailDrawer({
                               </div>
                             </td>
                             <td className="px-2.5 py-1.5 font-mono-code text-[11px]">
-                              {CHECK_TYPE_LABELS[obs.checkType] ?? obs.checkType}
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span>{CHECK_TYPE_LABELS[obs.checkType] ?? obs.checkType}</span>
+                                {auxLabel ? (
+                                  <Badge tone="cobalt" className="px-1 py-0 text-[10px] font-sans">
+                                    {auxLabel}
+                                  </Badge>
+                                ) : null}
+                              </div>
                             </td>
                             <td className="px-2.5 py-1.5">
                               <Badge tone={okObs ? 'emerald' : obs.errorClass === 'probe_error' ? 'amber' : 'rose'}>

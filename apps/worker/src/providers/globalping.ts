@@ -51,7 +51,7 @@ const CM_NETWORK_RE = /\b(?:china\s*mobile|cmnet|cmcc|cmi|tietong)\b|移动/i;
 
 const TIMEOUT_TEXT_RE = /\b(?:timed?\s*out|timeout|deadline\s*exceeded)\b/i;
 const PROBE_ERR_TEXT_RE =
-  /\b(?:probe\s*(?:error|offline|internal|disconnected)|internal\s*error|permission\s*denied|failed\s*to\s*spawn|socket\s*error)\b/i;
+  /\b(?:probe\s*(?:error|offline|internal|disconnected)|internal\s*error|permission\s*denied|failed\s*to\s*spawn|socket\s*error|ipv6\s+(?:is\s+)?not\s+supported|no\s+ipv6\s+(?:connectivity|probes?))\b/i;
 const TARGET_ERROR_RE = /\b(?:target|host|hostname|domain|ip(?:\s+address)?)\b/i;
 
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
@@ -469,7 +469,19 @@ function classifyValidationError(
   errMessage: string,
   params: Record<string, unknown> | undefined,
 ): 'TARGET_UNREACHABLE' | 'PROBE_UNAVAILABLE' {
-  if (errType === 'no_probes_found' || /\bno\s+.*probes?\b/i.test(errMessage)) {
+  if (
+    errType === 'no_probes_found' ||
+    errType === 'probes_unavailable' ||
+    /\b(?:no\s+.*probes?|probes?\s+(?:unavailable|offline|not\s+found)|not\s+enough\s+probes?|no\s+matching\s+(?:probes?|locations?))\b/i.test(
+      errMessage,
+    ) ||
+    /\b(?:ipv6|ip\s*version\s*6)\b.*\b(?:not\s+supported|unsupported|unavailable|not\s+available)\b/i.test(
+      errMessage,
+    ) ||
+    /\b(?:not\s+supported|unsupported|unavailable|not\s+available)\b.*\b(?:ipv6|ip\s*version\s*6)\b/i.test(
+      errMessage,
+    )
+  ) {
     return 'PROBE_UNAVAILABLE';
   }
   if (isPlainObject(params)) {
@@ -627,7 +639,8 @@ export class GlobalpingAdapter implements ProbeProviderAdapter {
     }
 
     const { locations, requestedProbes } = buildLocations(req.probeSelection);
-    const resolvedIpVersion = req.ipVersion ?? req.probeSelection.ipVersion;
+    const resolvedIpVersion =
+      req.ipVersion === 4 || req.ipVersion === 6 ? req.ipVersion : req.probeSelection.ipVersion;
     const explicitIpVersion =
       resolvedIpVersion === 4 || resolvedIpVersion === 6 ? resolvedIpVersion : undefined;
 

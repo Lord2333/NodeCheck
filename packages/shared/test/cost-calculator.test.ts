@@ -737,4 +737,111 @@ describe('dual-dimension cost & quota calculator', () => {
     expect(sharedRoot.ZERO_COST_RECOMMENDED_PRESET).toBe(ZERO_COST_RECOMMENDED_PRESET);
     expect(sharedRoot.CostEstimateInputSchema).toBe(CostEstimateInputSchema);
   });
+
+  it('scales tasks and credits by dualStackNodeRatio under dual_both, ignores under prefer_ipv4/prefer_ipv6, adds GFW block diagnose ICMP probes, and reports 0 third-party credits for Worker DoH', () => {
+    const baseInput = {
+      nodeCount: 40,
+      dedupRatio: 1,
+      cfPlan: 'free' as const,
+      plans: [
+        {
+          runsPerDay: 10,
+          strategy: 'quota_saver' as const,
+          reviewTriggerRatio: 0.1,
+          chunkSize: 10,
+          pollIntervalSec: 60,
+          queueSaverMode: true,
+          notifyMsgsPerRun: 0,
+          primaryProviders: [
+            { type: 'globalping' as const, probesPerRun: 1, checkTypesCount: 1, authenticated: true },
+          ],
+          reviewProviders: [
+            {
+              type: 'bt_probe' as const,
+              probesPerRun: 2,
+              checkTypesCount: 1,
+              freeQuotaMonthly: 0,
+              unitPrice: 0.01,
+            },
+          ],
+        },
+      ],
+    };
+
+    const singleStack = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 0,
+      dualStackPolicy: 'dual_both',
+      gfwBlockDiagnoseRatio: 0,
+    });
+
+    const halfDualBoth = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 0.5,
+      dualStackPolicy: 'dual_both',
+      gfwBlockDiagnoseRatio: 0,
+    });
+
+    const fullDualBoth = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 1,
+      dualStackPolicy: 'dual_both',
+      gfwBlockDiagnoseRatio: 0,
+    });
+
+    const preferIpv4 = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 1,
+      dualStackPolicy: 'prefer_ipv4',
+      gfwBlockDiagnoseRatio: 0,
+    });
+
+    // dual_both scales effective family targets by (1 + dualStackNodeRatio)
+    expect(halfDualBoth.cloudflare.dailyTasks).toBeCloseTo(singleStack.cloudflare.dailyTasks * 1.5, 4);
+    expect(fullDualBoth.cloudflare.dailyTasks).toBeCloseTo(singleStack.cloudflare.dailyTasks * 2, 4);
+    expect(fullDualBoth.providers.btProbe.dailyCredits).toBeCloseTo(
+      singleStack.providers.btProbe.dailyCredits * 2,
+      4,
+    );
+    expect(fullDualBoth.providers.globalping.peakTestsPerRun).toBeCloseTo(
+      singleStack.providers.globalping.peakTestsPerRun * 2,
+      4,
+    );
+    // prefer_ipv4 keeps 1x tasks even when dualStackNodeRatio = 1
+    expect(preferIpv4.cloudflare.dailyTasks).toBeCloseTo(singleStack.cloudflare.dailyTasks, 4);
+    expect(preferIpv4.diagnostics.dualStackMultiplier).toBe(1);
+    expect(fullDualBoth.diagnostics.dualStackMultiplier).toBe(2);
+
+    // GFW block diagnose ratio adds 3 ICMP probes per confirmed GFW-blocked target (2 CN -> bt_probe, 1 overseas -> globalping)
+    const withDiagnose = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 0,
+      dualStackPolicy: 'dual_both',
+      gfwBlockDiagnoseRatio: 0.05,
+    });
+    // 10 runs/day * 40 targets * 0.05 = 20 diagnosed targets/day -> 60 ICMP probes/day (40 CN bt_probe + 20 overseas globalping)
+    expect(withDiagnose.diagnostics.gfwDiagnoseDailyIcmpProbes).toBeCloseTo(60, 4);
+    expect(withDiagnose.providers.btProbe.diagnoseDailyCredits).toBeCloseTo(40, 4);
+    expect(withDiagnose.providers.btProbe.dailyCredits).toBeCloseTo(
+      singleStack.providers.btProbe.dailyCredits + 40,
+      4,
+    );
+    expect(withDiagnose.cloudflare.dailyObs).toBeCloseTo(singleStack.cloudflare.dailyObs + 60, 4);
+
+    // Clamps out-of-range ratios safely to [0, 1]
+    const clamped = estimateSystemCost({
+      ...baseInput,
+      dualStackNodeRatio: 2.5,
+      gfwBlockDiagnoseRatio: -0.4,
+    });
+    expect(clamped.diagnostics.dualStackNodeRatio).toBe(1);
+    expect(clamped.diagnostics.gfwBlockDiagnoseRatio).toBe(0);
+    expect(clamped.diagnostics.dualStackMultiplier).toBe(2);
+
+    // Worker DoH explicitly uses 0 third-party probe credits
+    expect(withDiagnose.doh.thirdPartyCreditsPerDay).toBe(0);
+    expect(withDiagnose.doh.thirdPartyCreditsMonthly).toBe(0);
+    expect(withDiagnose.doh.note).toMatch(/0/);
+  });
 });
+

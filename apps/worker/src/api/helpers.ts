@@ -1,6 +1,8 @@
 import {
   CfPlanSchema,
   CostEstimateInputSchema,
+  DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
+  DualStackPolicySchema,
   PollingConfigSchema,
   StagesConfigSchema,
   ZERO_COST_RECOMMENDED_PRESET,
@@ -10,6 +12,7 @@ import {
   type CostEstimateOutput,
   type CostPlanInput,
   type CostProviderEntryInput,
+  type DualStackPolicy,
   type ProviderType,
 } from '@nodecheck/shared';
 import { eq } from 'drizzle-orm';
@@ -24,6 +27,7 @@ import {
   nodes,
   providerAccounts,
 } from '../db/schema';
+import { DEFAULT_DNS_CACHE_TTL_SEC, DEFAULT_DOH_ENDPOINTS } from '../dns/doh';
 import { DEFAULT_CONTROL_TARGETS, type ControlTargetsConfig } from '../queue/handlers';
 import { maskSecret } from '../security/crypto';
 import { redactSensitive } from '../security/redact';
@@ -61,6 +65,11 @@ export interface RuntimeSettingsDoc {
   queueSaverMode: boolean;
   controlTargets: ControlTargetsConfig;
   retentionDays: RetentionDaysConfig;
+  dohEndpoints: string[];
+  dnsCacheDefaultTtlSec: number;
+  defaultDualStackPolicy: DualStackPolicy;
+  globalAuxDiagnosticPorts: number[];
+  ipv6FallbackProviderIds: string[];
 }
 
 export interface CostModelSettingsDoc {
@@ -125,12 +134,19 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsDoc = {
   controlTargets: {
     domestic: [...DEFAULT_CONTROL_TARGETS.domestic],
     overseas: [...DEFAULT_CONTROL_TARGETS.overseas],
+    domesticV6: [...DEFAULT_CONTROL_TARGETS.domesticV6],
+    overseasV6: [...DEFAULT_CONTROL_TARGETS.overseasV6],
   },
   retentionDays: {
     observations: 14,
     batches: 90,
     daily: 365,
   },
+  dohEndpoints: [...DEFAULT_DOH_ENDPOINTS],
+  dnsCacheDefaultTtlSec: DEFAULT_DNS_CACHE_TTL_SEC,
+  defaultDualStackPolicy: 'dual_both',
+  globalAuxDiagnosticPorts: [],
+  ipv6FallbackProviderIds: [],
 };
 
 export const DEFAULT_COST_MODEL_SETTINGS: CostModelSettingsDoc = {
@@ -867,8 +883,13 @@ export async function loadRuntimeSettingsDoc(db: AppDb): Promise<RuntimeSettings
       controlTargets: {
         domestic: [...DEFAULT_CONTROL_TARGETS.domestic],
         overseas: [...DEFAULT_CONTROL_TARGETS.overseas],
+        domesticV6: [...DEFAULT_CONTROL_TARGETS.domesticV6],
+        overseasV6: [...DEFAULT_CONTROL_TARGETS.overseasV6],
       },
       retentionDays: { ...DEFAULT_RUNTIME_SETTINGS.retentionDays },
+      dohEndpoints: [...DEFAULT_RUNTIME_SETTINGS.dohEndpoints],
+      globalAuxDiagnosticPorts: [...DEFAULT_RUNTIME_SETTINGS.globalAuxDiagnosticPorts],
+      ipv6FallbackProviderIds: [...DEFAULT_RUNTIME_SETTINGS.ipv6FallbackProviderIds],
     };
   }
   const raw = parseJsonSafe<Record<string, unknown>>(row.valueJson, {});
@@ -892,6 +913,44 @@ export async function loadRuntimeSettingsDoc(db: AppDb): Promise<RuntimeSettings
     );
     return valid.length > 0 ? valid : fallback;
   };
+
+  const parsedDohEndpoints = Array.isArray(raw.dohEndpoints)
+    ? [
+        ...new Set(
+          raw.dohEndpoints
+            .filter((u): u is string => typeof u === 'string')
+            .map((u) => u.trim())
+            .filter((u) => /^https:\/\//i.test(u)),
+        ),
+      ]
+    : [];
+
+  const parsedPolicy = DualStackPolicySchema.safeParse(raw.defaultDualStackPolicy);
+  const parsedAuxPorts = Array.isArray(raw.globalAuxDiagnosticPorts)
+    ? [
+        ...new Set(
+          raw.globalAuxDiagnosticPorts.filter(
+            (p): p is number =>
+              typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535,
+          ),
+        ),
+      ]
+    : [];
+  const parsedFallbackIds = Array.isArray(raw.ipv6FallbackProviderIds)
+    ? [
+        ...new Set(
+          raw.ipv6FallbackProviderIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0),
+        ),
+      ]
+    : [];
+
+  const rawTtl =
+    typeof raw.dnsCacheDefaultTtlSec === 'number' && Number.isFinite(raw.dnsCacheDefaultTtlSec)
+      ? Math.max(300, Math.min(86_400, Math.floor(raw.dnsCacheDefaultTtlSec)))
+      : DEFAULT_RUNTIME_SETTINGS.dnsCacheDefaultTtlSec;
 
   return {
     defaultTimezone:
@@ -921,6 +980,8 @@ export async function loadRuntimeSettingsDoc(db: AppDb): Promise<RuntimeSettings
     controlTargets: {
       domestic: parseTargets(rawControl.domestic, [...DEFAULT_CONTROL_TARGETS.domestic]),
       overseas: parseTargets(rawControl.overseas, [...DEFAULT_CONTROL_TARGETS.overseas]),
+      domesticV6: parseTargets(rawControl.domesticV6, [...DEFAULT_CONTROL_TARGETS.domesticV6]),
+      overseasV6: parseTargets(rawControl.overseasV6, [...DEFAULT_CONTROL_TARGETS.overseasV6]),
     },
     retentionDays: {
       observations:
@@ -936,6 +997,16 @@ export async function loadRuntimeSettingsDoc(db: AppDb): Promise<RuntimeSettings
           ? Math.floor(rawRetention.daily)
           : DEFAULT_RUNTIME_SETTINGS.retentionDays.daily,
     },
+    dohEndpoints:
+      parsedDohEndpoints.length > 0
+        ? parsedDohEndpoints
+        : [...DEFAULT_RUNTIME_SETTINGS.dohEndpoints],
+    dnsCacheDefaultTtlSec: rawTtl,
+    defaultDualStackPolicy: parsedPolicy.success
+      ? parsedPolicy.data
+      : DEFAULT_RUNTIME_SETTINGS.defaultDualStackPolicy,
+    globalAuxDiagnosticPorts: parsedAuxPorts,
+    ipv6FallbackProviderIds: parsedFallbackIds,
   };
 }
 
@@ -1110,19 +1181,30 @@ function estimateProbesFromSelection(sel: {
   return sel.limitPerGroup ?? 1;
 }
 
-export async function buildLiveCostEstimateInput(db: AppDb): Promise<CostEstimateInput> {
+export async function buildLiveCostEstimateInput(
+  db: AppDb,
+  preloaded?: {
+    allNodes?: Array<typeof nodes.$inferSelect>;
+    allProviders?: Array<typeof providerAccounts.$inferSelect>;
+  },
+): Promise<CostEstimateInput> {
   const [runtime, costModel, allNodes, allPlans, allProviders] = await Promise.all([
     loadRuntimeSettingsDoc(db),
     loadCostModelSetting(db),
-    db.select().from(nodes).all(),
+    preloaded?.allNodes ? Promise.resolve(preloaded.allNodes) : db.select().from(nodes).all(),
     db.select().from(checkPlans).all(),
-    db.select().from(providerAccounts).all(),
+    preloaded?.allProviders
+      ? Promise.resolve(preloaded.allProviders)
+      : db.select().from(providerAccounts).all(),
   ]);
 
   const activeEnabledNodes = allNodes.filter((n) => n.enabled === 1 && n.sourceStatus === 'active');
   const nodeCount = activeEnabledNodes.length;
   const distinctEndpoints = new Set(activeEnabledNodes.map((n) => n.endpointKey)).size;
   const dedupRatio = nodeCount > 0 ? Math.max(0.01, Math.min(1, distinctEndpoints / nodeCount)) : 1;
+  const dualStackCount = activeEnabledNodes.filter((n) => n.detectedIpProtocol === 'dual_stack').length;
+  const dualStackNodeRatio =
+    nodeCount > 0 ? Math.round((dualStackCount / nodeCount) * 10_000) / 10_000 : 0;
 
   const providerMap = new Map(allProviders.map((p) => [p.id, p]));
 
@@ -1214,15 +1296,24 @@ export async function buildLiveCostEstimateInput(db: AppDb): Promise<CostEstimat
     avgUiReqDay: costModel.avgUiReqDay,
     warnPct: costModel.warnPct,
     dangerPct: costModel.dangerPct,
+    dualStackNodeRatio,
+    dualStackPolicy: runtime.defaultDualStackPolicy,
+    gfwBlockDiagnoseRatio: DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
     plans,
   };
 }
 
-export async function computeLiveQuotaEstimate(db: AppDb): Promise<{
+export async function computeLiveQuotaEstimate(
+  db: AppDb,
+  preloaded?: {
+    allNodes?: Array<typeof nodes.$inferSelect>;
+    allProviders?: Array<typeof providerAccounts.$inferSelect>;
+  },
+): Promise<{
   input: CostEstimateInput;
   estimate: CostEstimateOutput;
 }> {
-  const input = await buildLiveCostEstimateInput(db);
+  const input = await buildLiveCostEstimateInput(db, preloaded);
   const parsed = CostEstimateInputSchema.parse(input);
   const estimate = estimateSystemCost(parsed);
   return { input: parsed, estimate };

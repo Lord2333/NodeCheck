@@ -1,4 +1,9 @@
-import { ProbeGroupSchema, ProviderTypeSchema, type ProviderType } from '@nodecheck/shared';
+import {
+  Ipv6ModeSchema,
+  ProbeGroupSchema,
+  ProviderTypeSchema,
+  type ProviderType,
+} from '@nodecheck/shared';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -212,26 +217,21 @@ function validateProviderConfigUrls(config: Record<string, unknown>): void {
 
 const NUMERIC_NODE_ID_RE = /^-?[1-9]\d*$/;
 
-function normalizeAndValidateProviderConfig(
+function normalizeNodeIdListField(
   providerType: string,
-  config: Record<string, unknown>,
-): Record<string, unknown> {
-  validateProviderConfigUrls(config);
-
-  if (config.selectedNodeIds === undefined) {
-    return config;
+  rawList: unknown,
+  fieldName: string,
+): string[] {
+  if (!Array.isArray(rawList)) {
+    throw new ApiError(400, 'VALIDATION_ERROR', `config.${fieldName} must be an array`);
   }
-
-  if (!Array.isArray(config.selectedNodeIds)) {
-    throw new ApiError(400, 'VALIDATION_ERROR', 'config.selectedNodeIds must be an array');
-  }
-  if (config.selectedNodeIds.length > 100) {
-    throw new ApiError(400, 'VALIDATION_ERROR', 'config.selectedNodeIds cannot exceed 100 nodes');
+  if (rawList.length > 100) {
+    throw new ApiError(400, 'VALIDATION_ERROR', `config.${fieldName} cannot exceed 100 nodes`);
   }
 
   const normalized: string[] = [];
   const seen = new Set<string>();
-  for (const rawItem of config.selectedNodeIds) {
+  for (const rawItem of rawList) {
     const rawStr =
       typeof rawItem === 'number' && Number.isSafeInteger(rawItem)
         ? String(rawItem)
@@ -242,7 +242,7 @@ function normalizeAndValidateProviderConfig(
       throw new ApiError(
         400,
         'VALIDATION_ERROR',
-        'config.selectedNodeIds entries must be non-empty node IDs',
+        `config.${fieldName} entries must be non-empty node IDs`,
       );
     }
     const stripped =
@@ -261,11 +261,46 @@ function normalizeAndValidateProviderConfig(
       normalized.push(stripped);
     }
   }
+  return normalized;
+}
 
-  return {
-    ...config,
-    selectedNodeIds: normalized,
-  };
+function normalizeAndValidateProviderConfig(
+  providerType: string,
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  validateProviderConfigUrls(config);
+
+  const out: Record<string, unknown> = { ...config };
+
+  if (out.selectedNodeIds !== undefined) {
+    out.selectedNodeIds = normalizeNodeIdListField(
+      providerType,
+      out.selectedNodeIds,
+      'selectedNodeIds',
+    );
+  }
+
+  if (out.ipv6Mode !== undefined) {
+    const parsedMode = Ipv6ModeSchema.safeParse(out.ipv6Mode);
+    if (!parsedMode.success) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        'config.ipv6Mode must be one of "disabled", "literal_pass_through", or "native_param"',
+      );
+    }
+    out.ipv6Mode = parsedMode.data;
+  }
+
+  if (out.ipv6SupportedProbeCodes !== undefined) {
+    out.ipv6SupportedProbeCodes = normalizeNodeIdListField(
+      providerType,
+      out.ipv6SupportedProbeCodes,
+      'ipv6SupportedProbeCodes',
+    );
+  }
+
+  return out;
 }
 
 export async function formatProviderRow(

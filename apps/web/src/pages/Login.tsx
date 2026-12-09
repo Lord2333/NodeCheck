@@ -1,7 +1,8 @@
-import { Lock, Radio, ShieldAlert } from 'lucide-react';
+import { Lock, ShieldAlert } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, ApiClientError } from '../lib/api';
+import { BrandLogo } from '../components/BrandLogo';
 import { AlertBanner, Button, Card, CardContent, Input } from '../components/ui/primitives';
+import { api, ApiClientError } from '../lib/api';
 
 export interface LoginPageProps {
   onLoggedIn: () => void;
@@ -79,9 +80,7 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
     <div className="min-h-screen bg-[#F7F8FA] flex flex-col items-center justify-center p-4">
       <div className="w-full max-w-md space-y-5">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#1D4ED8] text-white shadow-xs">
-            <Radio className="h-5 w-5" />
-          </div>
+          <BrandLogo size={40} className="shrink-0 shadow-xs rounded-[10px]" />
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-[#0F172A]">NodeCheck</h1>
             <p className="text-xs text-slate-500">代理节点可用性与跨境连通性巡检台</p>

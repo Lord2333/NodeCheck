@@ -1,16 +1,19 @@
 import {
+  GfwBlockScopeSchema,
   ThresholdsSchema,
+  normalizeNodeStatus,
+  type GfwBlockScope,
   type NodeStatus,
   type ProbeCapability,
   type ProbeGroup,
   type Thresholds,
 } from '@nodecheck/shared';
 
-export const RULE_VERSION = 'v1.0' as const;
+export const RULE_VERSION = 'v2.0' as const;
 
 export const NODE_STATUS_SEVERITY: Readonly<Record<NodeStatus, number>> = {
   endpoint_unreachable: 5,
-  suspected_cross_border_restricted: 4,
+  gfw_blocked: 4,
   partial_degraded: 3,
   healthy: 2,
   check_error_indeterminate: 1,
@@ -20,10 +23,24 @@ export const NODE_STATUS_SEVERITY: Readonly<Record<NodeStatus, number>> = {
 export const NODE_STATUS_LABELS: Readonly<Record<NodeStatus, string>> = {
   healthy: '正常',
   partial_degraded: '部分线路异常',
-  suspected_cross_border_restricted: '疑似跨境访问受限',
+  gfw_blocked: '被墙',
   endpoint_unreachable: '端点连接失败',
   check_error_indeterminate: '无法判断',
   unsupported_protocol: '协议不支持',
+};
+
+export const GFW_BLOCK_SCOPE_SEVERITY: Readonly<Record<GfwBlockScope, number>> = {
+  ip_blocked: 3,
+  port_blocked: 2,
+  indeterminate_icmp_disabled: 1,
+  none: 0,
+};
+
+export const GFW_BLOCK_SCOPE_LABELS: Readonly<Record<GfwBlockScope, string>> = {
+  none: '无',
+  port_blocked: '被墙 · 端口',
+  ip_blocked: '被墙 · IP',
+  indeterminate_icmp_disabled: '被墙 · 禁Ping待定',
 };
 
 export const PROBE_GROUP_LABELS: Readonly<Record<ProbeGroup, string>> = {
@@ -35,16 +52,36 @@ export const PROBE_GROUP_LABELS: Readonly<Record<ProbeGroup, string>> = {
 };
 
 export const SINGLE_REGION_NO_OVERSEAS_DISCLAIMER =
-  '本计划未配置海外对照探针，无法区分机器故障与跨境受限';
+  '本计划未配置海外对照探针，无法区分机器故障与被墙';
+
+export const NO_MAINLAND_PROBES_DISCLAIMER = '本计划未配置大陆探针，无法判断是否被墙';
 
 export function getNodeStatusSeverity(status: NodeStatus): number {
   return NODE_STATUS_SEVERITY[status];
 }
 
+export function normalizeGfwBlockScope(raw: unknown): GfwBlockScope {
+  if (typeof raw === 'string') {
+    const parsed = GfwBlockScopeSchema.safeParse(raw);
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  return 'none';
+}
+
+export function getGfwBlockScopeSeverity(scope: GfwBlockScope | null | undefined): number {
+  return GFW_BLOCK_SCOPE_SEVERITY[normalizeGfwBlockScope(scope)];
+}
+
+export function compareGfwBlockScopeSeverity(a: GfwBlockScope, b: GfwBlockScope): number {
+  return GFW_BLOCK_SCOPE_SEVERITY[a] - GFW_BLOCK_SCOPE_SEVERITY[b];
+}
+
 export function isAbnormalNodeStatus(status: NodeStatus): boolean {
   return (
     status === 'endpoint_unreachable' ||
-    status === 'suspected_cross_border_restricted' ||
+    status === 'gfw_blocked' ||
     status === 'partial_degraded'
   );
 }
@@ -56,6 +93,8 @@ export function compareNodeStatusSeverity(a: NodeStatus, b: NodeStatus): number 
 export interface NodePlanStateRow {
   planId: string;
   status: NodeStatus;
+  gfwBlockScope?: GfwBlockScope | null;
+  remediationHint?: string | null;
   lastBatchId?: string | null;
   lastCheckedAt?: number | null;
   lastValidCheckAt?: number | null;
@@ -67,6 +106,8 @@ export interface NodePlanStateRow {
 
 export interface NodeCurrentStateSummary {
   status: NodeStatus;
+  gfwBlockScope: GfwBlockScope;
+  remediationHint: string | null;
   sourcePlanId: string | null;
   lastBatchId: string | null;
   lastCheckedAt: number | null;
@@ -83,16 +124,25 @@ function normalizeTimestamp(ts: number | null | undefined): number {
 
 /**
  * Returns true if `candidate` should replace `current` as the highest-priority plan state.
- * Order: higher severity -> later lastCheckedAt -> lexicographically smaller planId (deterministic).
+ * Order (Spec §5.5): status severity -> gfwBlockScope severity -> later lastCheckedAt -> lexicographically smaller planId.
  */
 function isHigherPriorityPlanState(
   candidate: NodePlanStateRow,
   current: NodePlanStateRow,
 ): boolean {
+  const candidateStatus = normalizeNodeStatus(candidate.status);
+  const currentStatus = normalizeNodeStatus(current.status);
   const severityDiff =
-    NODE_STATUS_SEVERITY[candidate.status] - NODE_STATUS_SEVERITY[current.status];
+    NODE_STATUS_SEVERITY[candidateStatus] - NODE_STATUS_SEVERITY[currentStatus];
   if (severityDiff !== 0) {
     return severityDiff > 0;
+  }
+
+  const scopeDiff =
+    getGfwBlockScopeSeverity(candidate.gfwBlockScope) -
+    getGfwBlockScopeSeverity(current.gfwBlockScope);
+  if (scopeDiff !== 0) {
+    return scopeDiff > 0;
   }
 
   const candidateTs = normalizeTimestamp(candidate.lastCheckedAt);
@@ -106,7 +156,7 @@ function isHigherPriorityPlanState(
 
 /**
  * Roll up per-plan confirmed states (`node_plan_states`) into a single global node state
- * (`node_current_states`) per Spec Section 7.3 severity precedence.
+ * (`node_current_states`) per Spec Section 5.5 severity & block-scope precedence.
  */
 export function rollupNodeCurrentState(
   planStates: readonly NodePlanStateRow[],
@@ -114,6 +164,8 @@ export function rollupNodeCurrentState(
   if (planStates.length === 0) {
     return {
       status: 'check_error_indeterminate',
+      gfwBlockScope: 'none',
+      remediationHint: null,
       sourcePlanId: null,
       lastBatchId: null,
       lastCheckedAt: null,
@@ -134,7 +186,9 @@ export function rollupNodeCurrentState(
   }
 
   return {
-    status: winner.status,
+    status: normalizeNodeStatus(winner.status),
+    gfwBlockScope: normalizeGfwBlockScope(winner.gfwBlockScope),
+    remediationHint: winner.remediationHint ?? null,
     sourcePlanId: winner.planId,
     lastBatchId: winner.lastBatchId ?? null,
     lastCheckedAt: winner.lastCheckedAt ?? null,
@@ -148,14 +202,28 @@ export function rollupNodeCurrentState(
 
 export type GroupVerdictState = 'group_ok' | 'group_failed';
 
+export interface GroupIpVersionEvidence {
+  total: number;
+  success: number;
+  avgRttMs: number | null;
+  state: GroupVerdictState;
+}
+
 export interface GroupEvidence {
   total: number;
   success: number;
   failed: number;
   successRatePct: number;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  maxRttMs: number | null;
   state: GroupVerdictState;
   failedProviderAccountIds: string[];
   controlConfirmedHealthy: boolean | null;
+  byIpVersion?: {
+    v4?: GroupIpVersionEvidence;
+    v6?: GroupIpVersionEvidence;
+  };
 }
 
 export interface DiscardedControlGroup {
@@ -226,12 +294,24 @@ export interface VerdictEvidenceSummary {
   thresholds: Thresholds;
 }
 
+export type IndeterminateReason =
+  | 'insufficient_probes'
+  | 'missing_mainland_probes'
+  | 'unverified_cn_control'
+  | null;
+
 export interface VerdictExplanationInput {
   candidateStatus: NodeStatus;
   confirmedStatus: NodeStatus;
   consecutiveAbnormalRounds: number;
   consecutiveHealthyRounds: number;
   evidenceSummary: VerdictEvidenceSummary;
+  candidateGfwBlockScope?: GfwBlockScope;
+  candidateRemediationHint?: string | null;
+  indeterminateReason?: IndeterminateReason;
+  overseasFailedWhileMainlandOk?: boolean;
+  singleCnIspWarning?: boolean;
+  dualStackNotes?: readonly string[];
 }
 
 function formatPct(pct: number): string {
@@ -246,6 +326,14 @@ function formatGroupList(groups: readonly ProbeGroup[]): string {
   return groups.map((group) => PROBE_GROUP_LABELS[group]).join('、');
 }
 
+function countValidCnIspGroups(groups: Partial<Record<ProbeGroup, GroupEvidence>>): number {
+  let count = 0;
+  if (groups.cn_ct) count++;
+  if (groups.cn_cu) count++;
+  if (groups.cn_cm) count++;
+  return count;
+}
+
 /**
  * Build deterministic, human-readable Chinese explanation text from structured verdict evidence.
  */
@@ -256,9 +344,16 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
     consecutiveAbnormalRounds,
     consecutiveHealthyRounds,
     evidenceSummary: ev,
+    candidateGfwBlockScope = 'none',
+    candidateRemediationHint = null,
+    indeterminateReason = null,
+    overseasFailedWhileMainlandOk = false,
+    singleCnIspWarning = false,
+    dualStackNotes = [],
   } = input;
 
   const parts: string[] = [];
+  const validCnGroupCount = countValidCnIspGroups(ev.groups);
 
   switch (candidateStatus) {
     case 'unsupported_protocol': {
@@ -267,20 +362,44 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
     }
 
     case 'check_error_indeterminate': {
-      parts.push(
-        `无法判断：有效 TCP 探针数不足（${ev.validTcpCount}/${ev.thresholds.minValidProbes}）`,
-      );
+      if (indeterminateReason === 'unverified_cn_control') {
+        parts.push('无法判断：海外正常但大陆全部失败，因国内对照未完成校验，暂不判定被墙或宕机');
+      } else if (indeterminateReason === 'missing_mainland_probes') {
+        parts.push('无法判断：计划已配置大陆探针，但未获取到有效大陆运营商观测');
+      } else {
+        parts.push(
+          `无法判断：有效 TCP 探针数不足（${ev.validTcpCount}/${ev.thresholds.minValidProbes}）`,
+        );
+      }
       break;
     }
 
-    case 'suspected_cross_border_restricted': {
+    case 'gfw_blocked': {
       const overseas = ev.groups.overseas;
       const overseasText = overseas
         ? `${overseas.success}/${overseas.total}，${formatPct(overseas.successRatePct)}%`
         : '正常';
-      parts.push(
-        `疑似跨境访问受限：海外探针正常（${overseasText}），大陆 ${ev.verifiedFailedCnIspGroups.length} 个运营商组失败（${formatGroupList(ev.verifiedFailedCnIspGroups)}）且国内对照目标正常`,
-      );
+      if (ev.verifiedFailedCnIspGroups.length > 0) {
+        parts.push(
+          `被墙：海外探针正常（${overseasText}），大陆 ${ev.verifiedFailedCnIspGroups.length} 个运营商组失败（${formatGroupList(ev.verifiedFailedCnIspGroups)}）且国内对照目标正常`,
+        );
+      } else {
+        const failedList =
+          ev.failedCnIspGroups.length > 0 ? ev.failedCnIspGroups : ev.failedGroups;
+        if (failedList.length > 0) {
+          parts.push(
+            `被墙：海外探针正常（${overseasText}），大陆 ${failedList.length} 个运营商组失败（${formatGroupList(failedList)}）`,
+          );
+        } else {
+          parts.push(`被墙：海外探针正常（${overseasText}），大陆探针不可达`);
+        }
+      }
+      if (singleCnIspWarning) {
+        parts.push('仅测得 1 个大陆运营商，建议配置三网复核');
+      }
+      if (candidateRemediationHint) {
+        parts.push(candidateRemediationHint);
+      }
       break;
     }
 
@@ -292,6 +411,9 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
       if (ev.singleRegionNoOverseas) {
         parts.push(SINGLE_REGION_NO_OVERSEAS_DISCLAIMER);
       }
+      if (candidateRemediationHint) {
+        parts.push(candidateRemediationHint);
+      }
       break;
     }
 
@@ -300,8 +422,12 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
       if (ev.dualStack.anomaly !== null) {
         reasons.push(formatDualStackAnomalyLabel(ev.dualStack.anomaly));
       }
-      if (ev.failedGroups.length > 0) {
-        const groupDetails = ev.failedGroups
+      const relevantFailedGroups =
+        validCnGroupCount > 0 && ev.thresholds.mainlandFirstAvailability
+          ? ev.failedCnIspGroups
+          : ev.failedGroups;
+      if (relevantFailedGroups.length > 0) {
+        const groupDetails = relevantFailedGroups
           .map((g) => {
             const stats = ev.groups[g];
             return stats
@@ -311,7 +437,13 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
           .join('、');
         reasons.push(`失败分组：${groupDetails}`);
       }
-      if (
+      if (validCnGroupCount > 0 && ev.cnTcpSuccessRatePct !== null) {
+        if (ev.cnTcpSuccessRatePct < ev.thresholds.tcpMinSuccessRatePct) {
+          reasons.push(
+            `大陆 TCP 成功率 ${formatPct(ev.cnTcpSuccessRatePct)}%（低于阈值 ${formatPct(ev.thresholds.tcpMinSuccessRatePct)}%）`,
+          );
+        }
+      } else if (
         ev.totalTcpSuccessRatePct !== null &&
         ev.validTcpCount > 0 &&
         ev.successTcpCount * 100 < ev.thresholds.tcpMinSuccessRatePct * ev.validTcpCount
@@ -322,22 +454,36 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
       }
       parts.push(`部分线路异常：${reasons.length > 0 ? reasons.join('，') : '部分探针连通性下降'}`);
 
-      if (
-        ev.groups.overseas?.state === 'group_ok' &&
-        ev.failedCnIspGroups.length >= ev.thresholds.crossBorderMinFailedCnIsps &&
-        ev.unverifiedFailedCnIspGroups.length > 0
-      ) {
-        parts.push(
-          `大陆失败分组缺少国内对照目标确认（${formatGroupList(ev.unverifiedFailedCnIspGroups)}），未判定为跨境受限`,
-        );
+      if (validCnGroupCount === 0) {
+        parts.push(NO_MAINLAND_PROBES_DISCLAIMER);
+      }
+      if (candidateRemediationHint) {
+        parts.push(candidateRemediationHint);
       }
       break;
     }
 
     case 'healthy': {
       const rateText = formatPct(ev.totalTcpSuccessRatePct ?? 100);
-      parts.push(`节点正常：有效 TCP 探针总成功率 ${rateText}%（${ev.successTcpCount}/${ev.validTcpCount}）`);
+      if (validCnGroupCount > 0 && ev.cnTcpSuccessRatePct !== null) {
+        parts.push(
+          `节点正常：大陆 TCP 成功率 ${formatPct(ev.cnTcpSuccessRatePct)}%（有效 TCP 探针总成功率 ${rateText}%，${ev.successTcpCount}/${ev.validTcpCount}）`,
+        );
+      } else {
+        parts.push(
+          `节点正常：有效 TCP 探针总成功率 ${rateText}%（${ev.successTcpCount}/${ev.validTcpCount}）`,
+        );
+      }
+      if (overseasFailedWhileMainlandOk) {
+        parts.push('注：大陆三网连通正常，仅海外对照探针异常，请检查海外探针状态');
+      }
       break;
+    }
+  }
+
+  for (const note of dualStackNotes) {
+    if (note.trim().length > 0) {
+      parts.push(note.trim());
     }
   }
 
@@ -356,7 +502,7 @@ export function buildVerdictExplanation(input: VerdictExplanationInput): string 
     parts.push(warning.message);
   }
 
-  if (ev.diagnostics.icmpPing.failed > 0) {
+  if (ev.diagnostics.icmpPing.failed > 0 && candidateGfwBlockScope === 'none') {
     parts.push(
       `参考信息：ICMP 探测失败（${ev.diagnostics.icmpPing.failed}/${ev.diagnostics.icmpPing.total}），不单独判定节点失效`,
     );
@@ -444,8 +590,22 @@ function normalizeDualStackSide(value: unknown): DualStackSideStats | null {
   return { total, success, failed, successRatePct, ok };
 }
 
+function normalizeGroupIpVersionEvidence(value: unknown): GroupIpVersionEvidence | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const total = asNonNegInt(value.total);
+  const success = asNonNegInt(value.success);
+  const avgRttMs = asFiniteNum(value.avgRttMs) ?? asFiniteNum(value.avgRtt);
+  const state: GroupVerdictState =
+    value.state === 'group_ok' || value.state === 'group_failed'
+      ? value.state
+      : total > 0 && success * 2 >= total
+        ? 'group_ok'
+        : 'group_failed';
+  return { total, success, avgRttMs, state };
+}
+
 /**
- * Normalizes any persisted `evidence_summary_json` object (current v1.0 or legacy/partial D1 rows)
+ * Normalizes any persisted `evidence_summary_json` object (current v2.0 or legacy v1.0/partial D1 rows)
  * into a complete `VerdictEvidenceSummary` so API consumers never crash on missing nested fields.
  */
 export function normalizeEvidenceSummary(raw: unknown): VerdictEvidenceSummary | null {
@@ -472,6 +632,9 @@ export function normalizeEvidenceSummary(raw: unknown): VerdictEvidenceSummary |
       asFiniteNum(v.successRatePct) ??
       asFiniteNum(v.successRate) ??
       (total > 0 ? Math.round((success * 10000) / total) / 100 : 0);
+    const avgRttMs = asFiniteNum(v.avgRttMs) ?? asFiniteNum(v.avgRtt);
+    const minRttMs = asFiniteNum(v.minRttMs) ?? asFiniteNum(v.minRtt);
+    const maxRttMs = asFiniteNum(v.maxRttMs) ?? asFiniteNum(v.maxRtt);
     const state: GroupVerdictState =
       v.state === 'group_ok' || v.state === 'group_failed'
         ? v.state
@@ -483,14 +646,31 @@ export function normalizeEvidenceSummary(raw: unknown): VerdictEvidenceSummary |
       : [];
     const controlConfirmedHealthy =
       typeof v.controlConfirmedHealthy === 'boolean' ? v.controlConfirmedHealthy : null;
+
+    let byIpVersion: GroupEvidence['byIpVersion'];
+    if (isPlainRecord(v.byIpVersion)) {
+      const v4 = normalizeGroupIpVersionEvidence(v.byIpVersion.v4);
+      const v6 = normalizeGroupIpVersionEvidence(v.byIpVersion.v6);
+      if (v4 || v6) {
+        byIpVersion = {
+          ...(v4 ? { v4 } : {}),
+          ...(v6 ? { v6 } : {}),
+        };
+      }
+    }
+
     groups[k as ProbeGroup] = {
       total,
       success,
       failed,
       successRatePct,
+      avgRttMs,
+      minRttMs,
+      maxRttMs,
       state,
       failedProviderAccountIds,
       controlConfirmedHealthy,
+      ...(byIpVersion ? { byIpVersion } : {}),
     };
   }
 
@@ -597,4 +777,5 @@ export function normalizeEvidenceSummary(raw: unknown): VerdictEvidenceSummary |
     thresholds: thresholdsParsed.success ? thresholdsParsed.data : ThresholdsSchema.parse({}),
   };
 }
+
 

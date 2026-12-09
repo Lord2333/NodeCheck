@@ -29,6 +29,8 @@ import {
   evaluateNotificationPolicy,
   evaluateNotificationPolicyDetailed,
   isInQuietHours,
+  maskGfwBlockScopeForStatus,
+  maskRemediationHintForStatus,
   type BatchNodeResultInput,
   type NotificationPolicyInput,
   type RecentNotificationLogInput,
@@ -3344,6 +3346,617 @@ describe('Fix Round 2 regressions (mixed email_cf + HTTP retry estimation & dupl
     expect(await estimateQueueMessageSubrequests(db, notifyPayload, t0 + 60_000)).toBe(0);
   });
 });
+
+describe('Task 5: GFW block scope escalation notifications, cooldown bypass & V0.2.1 template placeholders', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  it('port_blocked -> ip_blocked inside confirmed gfw_blocked triggers in BOTH state_change_only and incident_and_recovery AND bypasses cooldownMin', () => {
+    const t0 = Date.parse('2026-12-09T04:00:00Z');
+    const recentLogs: RecentNotificationLogInput[] = [
+      {
+        channelId: 'c1',
+        nodeId: 'n_gfw_1',
+        alertType: 'node_result',
+        status: 'sent',
+        sentAt: t0,
+      },
+    ];
+
+    const escalationInput = [
+      {
+        nodeId: 'n_gfw_1',
+        nodeName: 'US-LA-03',
+        host: 'us-la.example.com',
+        port: 443,
+        status: 'gfw_blocked' as const,
+        prevStatus: 'gfw_blocked' as const,
+        statusChanged: false,
+        gfwBlockScope: 'ip_blocked' as const,
+        prevGfwBlockScope: 'port_blocked' as const,
+        blockScopeEscalationKind: 'port_to_ip' as const,
+        remediationHint: 'IP 被墙：海外 TCP 与 ICMP 均正常，但大陆 TCP 与 ICMP 均不可达，建议尝试更换服务器 IP。',
+        ipProtocol: 'ipv4' as const,
+        cnLatencySummary: '电信 超时 / 联通 超时 / 移动 超时',
+        explanationText: '被墙：IP 被墙',
+      },
+    ] as BatchNodeResultInput[];
+
+    // Within 60min cooldown (only 10min elapsed!): BOTH modes MUST fire and bypass cooldown!
+    for (const triggerMode of ['state_change_only', 'incident_and_recovery'] as const) {
+      const res = evaluateNotificationPolicyDetailed(
+        {
+          contentMode: 'abnormal_only',
+          aggregationMode: 'per_node',
+          triggerMode,
+          cooldownMin: 60,
+          channelIds: ['c1'],
+        },
+        escalationInput,
+        recentLogs,
+        t0 + 10 * 60_000,
+      );
+      expect(res.dispatches, triggerMode).toHaveLength(1);
+      expect(res.suppressed, triggerMode).toHaveLength(0);
+      const dispatch = res.dispatches[0]!;
+      expect(dispatch.alertType).toBe('node_result');
+      expect(dispatch.templateVars['node.gfwBlockScopeLabel']).toBe('被墙 · IP');
+      expect(dispatch.templateVars['node.remediationHint']).toContain('更换服务器 IP');
+      expect(dispatch.templateVars['node.ipProtocol']).toBe('ipv4');
+      expect(dispatch.templateVars['node.cnLatencySummary']).toBe('电信 超时 / 联通 超时 / 移动 超时');
+      expect(dispatch.content).toContain('被墙 · IP');
+      expect(dispatch.content).toContain('更换服务器 IP');
+      expect(dispatch.content).toContain('电信 超时 / 联通 超时 / 移动 超时');
+    }
+  });
+
+  it('indeterminate_icmp_disabled -> port_blocked | ip_blocked triggers state_change_only (respecting cooldownMin) and stays silent in incident_and_recovery', () => {
+    const t0 = Date.parse('2026-12-09T04:00:00Z');
+    const recentLogs: RecentNotificationLogInput[] = [
+      {
+        channelId: 'c1',
+        nodeId: 'n_gfw_2',
+        alertType: 'node_result',
+        status: 'sent',
+        sentAt: t0,
+      },
+    ];
+
+    const resolvedInput = [
+      {
+        nodeId: 'n_gfw_2',
+        nodeName: 'JP-V6-01',
+        host: 'jp-v6.example.com',
+        port: 443,
+        status: 'gfw_blocked' as const,
+        prevStatus: 'gfw_blocked' as const,
+        statusChanged: false,
+        gfwBlockScope: 'port_blocked' as const,
+        prevGfwBlockScope: 'indeterminate_icmp_disabled' as const,
+        blockScopeEscalationKind: 'indeterminate_to_resolved' as const,
+        remediationHint: '端口被墙：服务器禁 Ping，但大陆可连辅助端口 :22 而目标端口不通，建议尝试切换服务端口。',
+        ipProtocol: 'ipv6' as const,
+      },
+    ] as BatchNodeResultInput[];
+
+    // 1) state_change_only INSIDE cooldown (10 min < 60 min) -> suppressed_cooldown!
+    const insideCooldown = evaluateNotificationPolicyDetailed(
+      {
+        contentMode: 'abnormal_only',
+        aggregationMode: 'per_node',
+        triggerMode: 'state_change_only',
+        cooldownMin: 60,
+        channelIds: ['c1'],
+      },
+      resolvedInput,
+      recentLogs,
+      t0 + 10 * 60_000,
+    );
+    expect(insideCooldown.dispatches).toHaveLength(0);
+    expect(insideCooldown.suppressed).toHaveLength(1);
+    expect(insideCooldown.suppressed[0]?.reason).toBe('suppressed_cooldown');
+
+    // 2) state_change_only OUTSIDE cooldown (70 min >= 60 min) -> dispatches!
+    const outsideCooldown = evaluateNotificationPolicyDetailed(
+      {
+        contentMode: 'abnormal_only',
+        aggregationMode: 'per_node',
+        triggerMode: 'state_change_only',
+        cooldownMin: 60,
+        channelIds: ['c1'],
+      },
+      resolvedInput,
+      recentLogs,
+      t0 + 70 * 60_000,
+    );
+    expect(outsideCooldown.dispatches).toHaveLength(1);
+    expect(outsideCooldown.dispatches[0]?.templateVars['node.gfwBlockScopeLabel']).toBe('被墙 · 端口');
+    expect(outsideCooldown.dispatches[0]?.templateVars['node.ipProtocol']).toBe('ipv6');
+
+    // 3) incident_and_recovery -> silent (not a new incident or port_blocked -> ip_blocked escalation)
+    const incSilent = evaluateNotificationPolicyDetailed(
+      {
+        contentMode: 'abnormal_only',
+        aggregationMode: 'per_node',
+        triggerMode: 'incident_and_recovery',
+        cooldownMin: 60,
+        channelIds: ['c1'],
+      },
+      resolvedInput,
+      [],
+      t0 + 70 * 60_000,
+    );
+    expect(incSilent.dispatches).toHaveLength(0);
+  });
+
+  it('renders {{node.gfwBlockScopeLabel}}, {{node.remediationHint}}, {{node.ipProtocol}}, and {{node.cnLatencySummary}} in webhook templates and handleNotifyMessage end-to-end', async () => {
+    const db = createDb(env.DB);
+    const t0 = Date.parse('2026-12-09T06:00:00Z');
+    const t1 = t0 + 10 * 60_000; // 10 min later (inside 60min cooldown!)
+
+    await db.insert(nodes).values({
+      id: 'n_notify_v021',
+      name: 'JP-V6-01',
+      host: 'jp-v6.example.com',
+      port: 443,
+      endpointKey: 'jp-v6.example.com:443',
+      identityKey: 'id_n_notify_v021',
+      transportFamily: 'tcp',
+      probeCapability: 'tcp_supported',
+      sourceType: 'manual',
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'dns_aaaa_only',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(checkPlans).values({
+      id: 'plan_notify_v021',
+      name: 'V0.2.1 Notify Plan',
+      enabled: 1,
+      targetSelectorJson: '{"mode":"all"}',
+      cronExpr: '*/10 * * * *',
+      timezone: 'Asia/Shanghai',
+      checkStrategy: 'full',
+      stagesConfigJson: '{}',
+      pollingConfigJson: '{}',
+      thresholdsJson: '{}',
+      notificationPolicyId: 'pol_notify_v021',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    const whConfigEnc = await encryptSecret(
+      env.APP_MASTER_KEY,
+      JSON.stringify({
+        url: 'https://hooks.example.com/v021-gfw',
+        method: 'POST',
+        bodyTemplate:
+          '{"scope":"{{node.gfwBlockScopeLabel}}","hint":"{{node.remediationHint}}","proto":"{{node.ipProtocol}}","rtt":"{{node.cnLatencySummary}}"}',
+      }),
+      'notification_channels:ch_wh_v021:config',
+    );
+    await db.insert(notificationChannels).values({
+      id: 'ch_wh_v021',
+      name: 'Webhook V0.2.1',
+      channelType: 'webhook',
+      enabled: 1,
+      configEncrypted: whConfigEnc,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(notificationPolicies).values({
+      id: 'pol_notify_v021',
+      name: 'Policy V0.2.1',
+      channelIdsJson: JSON.stringify(['ch_wh_v021']),
+      contentMode: 'abnormal_only',
+      aggregationMode: 'per_node',
+      triggerMode: 'incident_and_recovery',
+      cooldownMin: 60,
+      repeatIntervalHr: 0,
+      systemAlertsEnabled: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    // Prior batch 1: confirmed gfw_blocked with port_blocked + sent log at t0
+    await db.insert(checkBatches).values([
+      {
+        id: 'b_v021_1',
+        planId: 'plan_notify_v021',
+        triggerType: 'schedule',
+        mutateHysteresis: 1,
+        sendNotifications: 1,
+        scheduledForUtc: t0,
+        status: 'completed',
+        currentStage: 'done',
+        ruleVersion: 'v2.0',
+        snapshotJson: JSON.stringify({ notificationPolicyId: 'pol_notify_v021' }),
+        deadlineAt: t0 + 300_000,
+        startedAt: t0,
+        finishedAt: t0 + 1_000,
+      },
+      {
+        id: 'b_v021_2',
+        planId: 'plan_notify_v021',
+        triggerType: 'schedule',
+        mutateHysteresis: 1,
+        sendNotifications: 1,
+        scheduledForUtc: t1,
+        status: 'completed',
+        currentStage: 'done',
+        ruleVersion: 'v2.0',
+        snapshotJson: JSON.stringify({ notificationPolicyId: 'pol_notify_v021' }),
+        deadlineAt: t1 + 300_000,
+        startedAt: t1,
+        finishedAt: t1 + 1_000,
+      },
+    ]);
+
+    await db.insert(nodeBatchSummaries).values([
+      {
+        id: 'nbs_v021_1',
+        batchId: 'b_v021_1',
+        planId: 'plan_notify_v021',
+        nodeId: 'n_notify_v021',
+        status: 'gfw_blocked',
+        gfwBlockScope: 'port_blocked',
+        remediationHint: '端口被墙：建议尝试切换服务端口。',
+        ruleVersion: 'v2.0',
+        explanationText: '被墙：端口被墙',
+        createdAt: t0 + 1_000,
+      },
+      {
+        id: 'nbs_v021_2',
+        batchId: 'b_v021_2',
+        planId: 'plan_notify_v021',
+        nodeId: 'n_notify_v021',
+        status: 'gfw_blocked',
+        gfwBlockScope: 'ip_blocked',
+        remediationHint: 'IP 被墙：建议尝试更换服务器 IP。',
+        ruleVersion: 'v2.0',
+        explanationText: '被墙：IP 被墙',
+        evidenceSummaryJson: JSON.stringify({
+          groups: {
+            cn_ct: { total: 1, success: 0, failed: 1, successRatePct: 0, avgRttMs: null, minRttMs: null, maxRttMs: null, state: 'group_failed', failedProviderAccountIds: [], controlConfirmedHealthy: true },
+            cn_cu: { total: 1, success: 0, failed: 1, successRatePct: 0, avgRttMs: null, minRttMs: null, maxRttMs: null, state: 'group_failed', failedProviderAccountIds: [], controlConfirmedHealthy: true },
+            cn_cm: { total: 1, success: 1, failed: 0, successRatePct: 100, avgRttMs: 52, minRttMs: 52, maxRttMs: 52, state: 'group_ok', failedProviderAccountIds: [], controlConfirmedHealthy: null },
+          },
+        }),
+        createdAt: t1 + 1_000,
+      },
+    ]);
+
+    await db.insert(notificationLogs).values({
+      id: 'nlog_v021_prev',
+      batchId: 'b_v021_1',
+      planId: 'plan_notify_v021',
+      nodeId: 'n_notify_v021',
+      channelId: 'ch_wh_v021',
+      alertType: 'node_result',
+      status: 'sent',
+      attempts: 1,
+      sentAt: t0 + 2_000,
+    });
+
+    const deliveredBodies: string[] = [];
+    await handleNotifyMessage(
+      env,
+      { type: 'queue_notify', batchId: 'b_v021_2', planId: 'plan_notify_v021' },
+      {
+        nowMs: t1 + 2_000,
+        fetchImpl: async (_url, init) => {
+          deliveredBodies.push(String(init?.body ?? ''));
+          return Response.json({ ok: true });
+        },
+      },
+    );
+
+    expect(deliveredBodies).toHaveLength(1);
+    const parsed = JSON.parse(deliveredBodies[0]!) as Record<string, string>;
+    expect(parsed.scope).toBe('被墙 · IP');
+    expect(parsed.hint).toBe('IP 被墙：建议尝试更换服务器 IP。');
+    expect(parsed.proto).toBe('ipv6');
+    expect(parsed.rtt).toBe('电信 超时 / 联通 超时 / 移动 52ms');
+  });
+
+  it('Fix Round 1 (Important #3) & Final Fix Wave (#6): masks non-abnormal statuses (healthy / check_error_indeterminate) to none, preserves Dual-Stack Row 6 endpoint_unreachable + 被墙 · 端口 scope/hint, and renders 正常 -> 被墙 · 端口 on Round 2', async () => {
+    const t0 = Date.UTC(2026, 11, 20, 4, 0, 0);
+
+    // 1. Unit check: healthy & check_error_indeterminate stay masked to 'none', while Dual-Stack Row 6 endpoint_unreachable preserves 端点连接失败 + 被墙 · 端口
+    expect(maskGfwBlockScopeForStatus('healthy', 'port_blocked')).toBe('none');
+    expect(maskRemediationHintForStatus('healthy', '建议换端口')).toBeNull();
+    expect(maskGfwBlockScopeForStatus('check_error_indeterminate', 'ip_blocked')).toBe('none');
+    expect(maskRemediationHintForStatus('check_error_indeterminate', '建议换 IP')).toBeNull();
+    expect(maskGfwBlockScopeForStatus('unsupported_protocol', 'ip_blocked')).toBe('none');
+    expect(maskRemediationHintForStatus('unsupported_protocol', '建议换 IP')).toBeNull();
+
+    const unitRes = evaluateNotificationPolicyDetailed(
+      {
+        contentMode: 'all_nodes',
+        aggregationMode: 'per_node',
+        triggerMode: 'every_run',
+        cooldownMin: 30,
+        repeatIntervalHr: 0,
+        channelIds: ['ch_i3'],
+      },
+      [
+        {
+          nodeId: 'n_r1_healthy',
+          nodeName: 'JP-R1-Healthy',
+          host: 'r1.example.com',
+          port: 443,
+          status: 'healthy',
+          prevStatus: 'healthy',
+          statusChanged: false,
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          explanationText: '当前处于异常观察期（第 1/2 轮）。',
+        },
+        {
+          nodeId: 'n_dual_row6',
+          nodeName: 'US-Dual-Row6',
+          host: 'dual-row6.example.com',
+          port: 443,
+          status: 'endpoint_unreachable',
+          prevStatus: 'healthy',
+          statusChanged: true,
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          explanationText: 'IPv4：被墙（被墙 · 端口）；IPv6：端点连接失败。',
+        },
+      ],
+      [],
+      t0,
+    );
+
+    expect(unitRes.dispatches).toHaveLength(2);
+    const healthyDispatch = unitRes.dispatches.find((d) => d.nodeId === 'n_r1_healthy')!;
+    expect(healthyDispatch.title).toContain('正常');
+    expect(healthyDispatch.title).not.toContain('被墙');
+    expect(healthyDispatch.content).toContain('正常');
+    expect(healthyDispatch.content).not.toContain('被墙 · 端口');
+    expect(healthyDispatch.content).not.toContain('建议：');
+    expect(healthyDispatch.templateVars['node.gfwBlockScope']).toBe('none');
+    expect(healthyDispatch.templateVars['node.gfwBlockScopeLabel']).toBe('');
+    expect(healthyDispatch.templateVars['node.remediationHint']).toBe('');
+
+    const unreachDispatch = unitRes.dispatches.find((d) => d.nodeId === 'n_dual_row6')!;
+    expect(unreachDispatch.title).toContain('端点连接失败');
+    expect(unreachDispatch.title).toContain('被墙 · 端口');
+    expect(unreachDispatch.content).toContain('正常 -> 端点连接失败（被墙 · 端口）');
+    expect(unreachDispatch.content).toContain('建议：端口被墙：建议尝试切换服务端口。');
+    expect(unreachDispatch.templateVars['node.gfwBlockScope']).toBe('port_blocked');
+    expect(unreachDispatch.templateVars['node.gfwBlockScopeLabel']).toBe('被墙 · 端口');
+    expect(unreachDispatch.templateVars['node.remediationHint']).toBe('端口被墙：建议尝试切换服务端口。');
+
+    const digest = buildMorningDigest(
+      [
+        {
+          nodeId: 'n_dual_row6',
+          nodeName: 'US-Dual-Row6',
+          host: 'dual-row6.example.com',
+          port: 443,
+          status: 'endpoint_unreachable',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          suppressedAt: t0,
+        },
+        {
+          nodeId: 'n_indet_leak',
+          nodeName: 'SG-Indeterminate',
+          host: 'indet.example.com',
+          port: 443,
+          status: 'check_error_indeterminate',
+          gfwBlockScope: 'ip_blocked',
+          remediationHint: 'IP 被墙：建议尝试更换服务器 IP。',
+          suppressedAt: t0,
+        },
+      ],
+      { nowMs: t0 + 60_000 },
+    );
+    expect(digest).not.toBeNull();
+    expect(digest!.content).toContain('端点连接失败（被墙 · 端口）');
+    expect(digest!.content).toContain('建议：端口被墙：建议尝试切换服务端口。');
+    expect(digest!.content).not.toContain('被墙 · IP');
+
+    // 2. End-to-end handleNotifyMessage D1 test: Round 1 archived healthy+port_blocked -> Round 2 confirmed gfw_blocked+port_blocked
+    const db = createDb(env.DB);
+    const encCfg = await encryptSecret(
+      env.APP_MASTER_KEY,
+      JSON.stringify({
+        url: 'https://hooks.example.com/i3',
+        method: 'POST',
+        bodyTemplate: JSON.stringify({
+          title: '{{title}}',
+          content: '{{content}}',
+          scope: '{{node.gfwBlockScopeLabel}}',
+          hint: '{{node.remediationHint}}',
+        }),
+      }),
+      'notification_channels:ch_wh_i3:config',
+    );
+
+    await db.insert(notificationChannels).values({
+      id: 'ch_wh_i3',
+      name: 'Webhook I3',
+      channelType: 'webhook',
+      enabled: 1,
+      configEncrypted: encCfg,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(notificationPolicies).values([
+      {
+        id: 'pol_i3_r1',
+        name: 'Policy I3 Round 1 All Nodes',
+        channelIdsJson: JSON.stringify(['ch_wh_i3']),
+        contentMode: 'all_nodes',
+        aggregationMode: 'per_node',
+        triggerMode: 'every_run',
+        cooldownMin: 30,
+        repeatIntervalHr: 0,
+        systemAlertsEnabled: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: 'pol_i3_r2',
+        name: 'Policy I3 Round 2 State Change',
+        channelIdsJson: JSON.stringify(['ch_wh_i3']),
+        contentMode: 'abnormal_only',
+        aggregationMode: 'per_node',
+        triggerMode: 'state_change_only',
+        cooldownMin: 30,
+        repeatIntervalHr: 0,
+        systemAlertsEnabled: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    ]);
+
+    await db.insert(nodes).values({
+      id: 'n_i3_e2e',
+      identityKey: 'vless|i3-e2e.example.com:443',
+      name: 'JP-I3-Observe',
+      transportFamily: 'tcp',
+      protocolHint: 'vless',
+      host: 'i3-e2e.example.com',
+      port: 443,
+      endpointKey: 'i3-e2e.example.com:443',
+      probeCapability: 'tcp_supported',
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'dns_a_only',
+      enabled: 1,
+      sourceType: 'manual',
+      sourceStatus: 'active',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(checkPlans).values({
+      id: 'plan_i3_e2e',
+      name: 'Plan I3 E2E',
+      enabled: 1,
+      targetSelectorJson: '{"mode":"all"}',
+      cronExpr: '*/15 * * * *',
+      timezone: 'Asia/Shanghai',
+      checkStrategy: 'full',
+      enabledCheckTypesJson: JSON.stringify(['tcping', 'icmp_ping']),
+      stagesConfigJson: '{}',
+      pollingConfigJson: '{}',
+      thresholdsJson: JSON.stringify({ failConfirmRounds: 2 }),
+      notificationPolicyId: 'pol_i3_r1',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    const t1 = t0 + 45 * 60_000;
+    await db.insert(checkBatches).values([
+      {
+        id: 'b_i3_r1',
+        planId: 'plan_i3_e2e',
+        triggerType: 'schedule',
+        mutateHysteresis: 1,
+        sendNotifications: 1,
+        scheduledForUtc: t0,
+        status: 'completed',
+        currentStage: 'done',
+        ruleVersion: 'v2.0',
+        snapshotJson: JSON.stringify({ notificationPolicyId: 'pol_i3_r1' }),
+        deadlineAt: t0 + 300_000,
+        startedAt: t0,
+        finishedAt: t0 + 1_000,
+      },
+      {
+        id: 'b_i3_r2',
+        planId: 'plan_i3_e2e',
+        triggerType: 'schedule',
+        mutateHysteresis: 1,
+        sendNotifications: 1,
+        scheduledForUtc: t1,
+        status: 'completed',
+        currentStage: 'done',
+        ruleVersion: 'v2.0',
+        snapshotJson: JSON.stringify({ notificationPolicyId: 'pol_i3_r2' }),
+        deadlineAt: t1 + 300_000,
+        startedAt: t1,
+        finishedAt: t1 + 1_000,
+      },
+    ]);
+
+    await db.insert(nodeBatchSummaries).values([
+      {
+        id: 'nbs_i3_r1',
+        batchId: 'b_i3_r1',
+        planId: 'plan_i3_e2e',
+        nodeId: 'n_i3_e2e',
+        status: 'healthy',
+        gfwBlockScope: 'port_blocked',
+        remediationHint: '端口被墙：建议尝试切换服务端口。',
+        ruleVersion: 'v2.0',
+        explanationText: '处于异常观察期（第 1/2 轮）',
+        createdAt: t0 + 1_000,
+      },
+      {
+        id: 'nbs_i3_r2',
+        batchId: 'b_i3_r2',
+        planId: 'plan_i3_e2e',
+        nodeId: 'n_i3_e2e',
+        status: 'gfw_blocked',
+        gfwBlockScope: 'port_blocked',
+        remediationHint: '端口被墙：建议尝试切换服务端口。',
+        ruleVersion: 'v2.0',
+        explanationText: '确认被墙（第 2/2 轮）',
+        createdAt: t1 + 1_000,
+      },
+    ]);
+
+    const r1Bodies: string[] = [];
+    await handleNotifyMessage(
+      env,
+      { type: 'queue_notify', batchId: 'b_i3_r1', planId: 'plan_i3_e2e', notificationPolicyId: 'pol_i3_r1' },
+      {
+        nowMs: t0 + 2_000,
+        fetchImpl: async (_url, init) => {
+          r1Bodies.push(String(init?.body ?? ''));
+          return Response.json({ ok: true });
+        },
+      },
+    );
+    expect(r1Bodies).toHaveLength(1);
+    const r1Parsed = JSON.parse(r1Bodies[0]!) as Record<string, string>;
+    expect(r1Parsed.title).toContain('正常');
+    expect(r1Parsed.content).toContain('正常');
+    expect(r1Parsed.content).not.toContain('被墙 · 端口');
+    expect(r1Parsed.content).not.toContain('建议：');
+    expect(r1Parsed.scope).toBe('');
+    expect(r1Parsed.hint).toBe('');
+
+    const r2Bodies: string[] = [];
+    await handleNotifyMessage(
+      env,
+      { type: 'queue_notify', batchId: 'b_i3_r2', planId: 'plan_i3_e2e', notificationPolicyId: 'pol_i3_r2' },
+      {
+        nowMs: t1 + 2_000,
+        fetchImpl: async (_url, init) => {
+          r2Bodies.push(String(init?.body ?? ''));
+          return Response.json({ ok: true });
+        },
+      },
+    );
+    expect(r2Bodies).toHaveLength(1);
+    const r2Parsed = JSON.parse(r2Bodies[0]!) as Record<string, string>;
+    expect(r2Parsed.content).toContain('正常 -> 被墙 · 端口');
+    expect(r2Parsed.content).not.toContain('被墙 · 端口 -> 被墙 · 端口');
+    expect(r2Parsed.scope).toBe('被墙 · 端口');
+    expect(r2Parsed.hint).toBe('端口被墙：建议尝试切换服务端口。');
+  });
+});
+
 
 
 

@@ -1,6 +1,9 @@
 import {
   CheckStrategySchema,
   CheckTypeSchema,
+  IpProtocolSchema,
+  IpProtocolSourceSchema,
+  IpVersionOverrideSchema,
   NodeStatusSchema,
   PollingConfigSchema,
   ProbeCapabilitySchema,
@@ -12,15 +15,24 @@ import {
   classifyTransport,
   createParsedEndpoint,
   dedupeParsedEndpoints,
+  inferIpProtocolHint,
   isValidHost,
+  isValidIpv4,
+  isValidIpv6,
   normalizeHost,
+  normalizeNodeStatus,
   normalizeProtocolHint,
   normalizeSni,
   parseSubscriptionWorker,
   sanitizeNodeName,
+  type GfwBlockScope,
+  type IpProtocol,
+  type IpProtocolSource,
+  type IpVersionOverride,
+  type NodeStatus,
   type ParsedEndpoint,
 } from '@nodecheck/shared';
-import { and, asc, desc, eq, gte, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -34,13 +46,27 @@ import {
   subscriptionNodes,
   subscriptions,
 } from '../../db/schema';
-import { normalizeEvidenceSummary } from '../../engine/rollup';
+import {
+  DEFAULT_DNS_CACHE_TTL_SEC,
+  DEFAULT_DOH_TIMEOUT_MS,
+  SubrequestBudget,
+  queryDohRecords,
+  resolveNodeIpProtocolFromDoh,
+} from '../../dns/doh';
+import {
+  isAbnormalNodeStatus,
+  normalizeEvidenceSummary,
+  normalizeGfwBlockScope,
+} from '../../engine/rollup';
+import { enqueueDnsRefreshChunks } from '../../queue/handlers';
 import { triggerManualBatch } from '../../scheduler/tick';
+import { isPrivateOrReservedIp } from '../../security/ssrf';
 import { parseManualOverrides } from '../../subscriptions/sync';
 import {
   ApiError,
   type ApiAppEnv,
   chunkArray,
+  loadRuntimeSettingsDoc,
   ok,
   parseJsonBody,
   parseJsonSafe,
@@ -49,8 +75,13 @@ import {
 } from '../helpers';
 
 const D1_IN_CHUNK_SIZE = 50;
-const D1_NODE_INSERT_CHUNK_SIZE = 5; // 5 * 18 cols = 90 bound params (< 100 D1 limit)
+const D1_NODE_INSERT_CHUNK_SIZE = 3; // 3 * 27 cols = 81 bound params (< 100 D1 limit)
 const MAX_RAW_IMPORT_BYTES = 512 * 1024;
+const MAX_BATCH_DNS_SYNC_HOSTS = 10;
+const BATCH_DNS_SYNC_BUDGET = 20;
+const SINGLE_DNS_SYNC_BUDGET = 4;
+
+const AuxDiagnosticPortsSchema = z.array(z.number().int().min(1).max(65535)).max(5);
 
 const NodesListQuerySchema = z.object({
   status: NodeStatusSchema.optional(),
@@ -74,6 +105,8 @@ const CreateNodeBodySchema = z.object({
   transportFamily: TransportFamilySchema.optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
   groupName: z.string().trim().max(120).nullable().optional(),
+  ipVersionOverride: IpVersionOverrideSchema.optional(),
+  auxDiagnosticPorts: AuxDiagnosticPortsSchema.optional(),
   enabled: z.boolean().default(true),
 });
 
@@ -89,6 +122,8 @@ const AllowlistedEndpointSchema = z
     transportFamily: TransportFamilySchema.optional(),
     tags: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
     groupName: z.string().trim().max(120).nullable().optional(),
+    ipVersionOverride: IpVersionOverrideSchema.optional(),
+    auxDiagnosticPorts: AuxDiagnosticPortsSchema.optional(),
   })
   .strip();
 
@@ -115,6 +150,8 @@ const PatchNodeBodySchema = z.object({
   transportFamily: TransportFamilySchema.optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
   groupName: z.string().trim().max(120).nullable().optional(),
+  ipVersionOverride: IpVersionOverrideSchema.optional(),
+  auxDiagnosticPorts: AuxDiagnosticPortsSchema.optional(),
   enabled: z.boolean().optional(),
   clearManualOverrides: z.boolean().optional(),
 });
@@ -134,18 +171,174 @@ const BatchCheckNowBodySchema = CheckNowBodySchema.extend({
   nodeIds: z.array(z.string().trim().min(1)).min(1).max(200),
 });
 
+const RefreshDnsBatchBodySchema = z.object({
+  nodeIds: z.array(z.string().trim().min(1)).max(500).optional(),
+});
+
 const HistoryQuerySchema = z.object({
   days: z.coerce.number().int().min(1).max(365).default(30),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   planId: z.string().min(1).optional(),
 });
 
+function escapeLikePrefix(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function normalizeAuxPorts(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (
+      typeof item === 'number' &&
+      Number.isInteger(item) &&
+      item >= 1 &&
+      item <= 65535 &&
+      !seen.has(item)
+    ) {
+      seen.add(item);
+      out.push(item);
+      if (out.length >= 5) break;
+    }
+  }
+  return out;
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === 'string');
+}
+
+function normalizeOverrideValue(raw: unknown): IpVersionOverride {
+  const parsed = IpVersionOverrideSchema.safeParse(raw);
+  return parsed.success ? parsed.data : 'auto';
+}
+
+function normalizeProtocolValue(raw: unknown): IpProtocol {
+  const parsed = IpProtocolSchema.safeParse(raw);
+  return parsed.success ? parsed.data : 'unknown';
+}
+
+function normalizeProtocolSourceValue(raw: unknown): IpProtocolSource {
+  const parsed = IpProtocolSourceSchema.safeParse(raw);
+  return parsed.success ? parsed.data : 'unknown';
+}
+
+function maskGfwBlockFields(
+  status: NodeStatus,
+  rawScope: unknown,
+  rawHint: string | null | undefined,
+): { gfwBlockScope: GfwBlockScope; remediationHint: string | null } {
+  const canCarry = isAbnormalNodeStatus(status);
+  return {
+    gfwBlockScope: canCarry ? normalizeGfwBlockScope(rawScope) : 'none',
+    remediationHint: canCarry ? (rawHint ?? null) : null,
+  };
+}
+
+function mapOverrideToProtocol(override: Exclude<IpVersionOverride, 'auto'>): IpProtocol {
+  if (override === 'ipv4') return 'ipv4';
+  if (override === 'ipv6') return 'ipv6';
+  return 'dual_stack';
+}
+
+function computeInitialProtocolColumns(input: {
+  host: string;
+  ipVersionOverride: IpVersionOverride;
+  nowMs: number;
+  defaultTtlSec?: number;
+}): {
+  ipVersionOverride: IpVersionOverride;
+  detectedIpProtocol: IpProtocol;
+  ipProtocolSource: IpProtocolSource;
+  dnsResolvedIpv4Json: string;
+  dnsResolvedIpv6Json: string;
+  dnsCheckedAt: number | null;
+  dnsTtlExpiresAt: number | null;
+  dnsConflictWarning: string | null;
+} {
+  const ttlSec = input.defaultTtlSec ?? DEFAULT_DNS_CACHE_TTL_SEC;
+  const hint = inferIpProtocolHint({ host: input.host });
+  const isLiteral = hint.ipProtocolSource === 'literal';
+  const isLiteralV6 = isLiteral && hint.detectedIpProtocol === 'ipv6';
+  const isLiteralV4 = isLiteral && hint.detectedIpProtocol === 'ipv4';
+  const isPublicLiteral = isLiteral && !isPrivateOrReservedIp(input.host);
+
+  const ipv4Json = isLiteralV4 && isPublicLiteral ? JSON.stringify([input.host]) : '[]';
+  const ipv6Json = isLiteralV6 && isPublicLiteral ? JSON.stringify([input.host]) : '[]';
+
+  if (input.ipVersionOverride !== 'auto') {
+    let conflictWarning: string | null = null;
+    if (isLiteralV4 && input.ipVersionOverride !== 'ipv4') {
+      conflictWarning = '已手动覆盖协议，但节点地址为字面 IPv4';
+    } else if (isLiteralV6 && input.ipVersionOverride !== 'ipv6') {
+      conflictWarning = '已手动覆盖协议，但节点地址为字面 IPv6';
+    }
+    return {
+      ipVersionOverride: input.ipVersionOverride,
+      detectedIpProtocol: mapOverrideToProtocol(input.ipVersionOverride),
+      ipProtocolSource: 'manual_override',
+      dnsResolvedIpv4Json: ipv4Json,
+      dnsResolvedIpv6Json: ipv6Json,
+      dnsCheckedAt: isLiteral ? input.nowMs : null,
+      dnsTtlExpiresAt: isLiteral ? input.nowMs + ttlSec * 1000 : null,
+      dnsConflictWarning: conflictWarning,
+    };
+  }
+
+  if (isLiteralV4 || isLiteralV6) {
+    return {
+      ipVersionOverride: 'auto',
+      detectedIpProtocol: isLiteralV6 ? 'ipv6' : 'ipv4',
+      ipProtocolSource: 'literal',
+      dnsResolvedIpv4Json: ipv4Json,
+      dnsResolvedIpv6Json: ipv6Json,
+      dnsCheckedAt: input.nowMs,
+      dnsTtlExpiresAt: input.nowMs + ttlSec * 1000,
+      dnsConflictWarning: null,
+    };
+  }
+
+  return {
+    ipVersionOverride: 'auto',
+    detectedIpProtocol: 'unknown',
+    ipProtocolSource: 'unknown',
+    dnsResolvedIpv4Json: '[]',
+    dnsResolvedIpv6Json: '[]',
+    dnsCheckedAt: null,
+    dnsTtlExpiresAt: null,
+    dnsConflictWarning: null,
+  };
+}
+
 function formatNodeRow(
   row: typeof nodes.$inferSelect,
   currentState?: typeof nodeCurrentStates.$inferSelect | null,
 ) {
-  const tags = parseJsonSafe<string[]>(row.tagsJson, []);
+  const tags = normalizeStringList(parseJsonSafe<unknown>(row.tagsJson, []));
   const manualOverrides = [...parseManualOverrides(row.manualOverrideJson)].sort();
+  const dnsResolvedIpv4 = normalizeStringList(
+    parseJsonSafe<unknown>(row.dnsResolvedIpv4Json, []),
+  );
+  const dnsResolvedIpv6 = normalizeStringList(
+    parseJsonSafe<unknown>(row.dnsResolvedIpv6Json, []),
+  );
+  const auxDiagnosticPorts = normalizeAuxPorts(
+    parseJsonSafe<unknown>(row.auxDiagnosticPortsJson, []),
+  );
+  const normalizedCurrentStatus = currentState
+    ? normalizeNodeStatus(currentState.status)
+    : null;
+  const gfwFields =
+    currentState && normalizedCurrentStatus
+      ? maskGfwBlockFields(
+          normalizedCurrentStatus,
+          currentState.gfwBlockScope,
+          currentState.remediationHint,
+        )
+      : null;
+
   return {
     id: row.id,
     name: row.name,
@@ -157,29 +350,41 @@ function formatNodeRow(
     transportFamily: row.transportFamily,
     protocolHint: row.protocolHint,
     probeCapability: row.probeCapability,
-    tags: Array.isArray(tags) ? tags : [],
+    tags,
     groupName: row.groupName,
     sourceType: row.sourceType,
     sourceStatus: row.sourceStatus,
     manualOverrides,
     enabled: row.enabled === 1,
+    ipVersionOverride: normalizeOverrideValue(row.ipVersionOverride),
+    detectedIpProtocol: normalizeProtocolValue(row.detectedIpProtocol),
+    ipProtocolSource: normalizeProtocolSourceValue(row.ipProtocolSource),
+    dnsResolvedIpv4,
+    dnsResolvedIpv6,
+    dnsCheckedAt: row.dnsCheckedAt ?? null,
+    dnsTtlExpiresAt: row.dnsTtlExpiresAt ?? null,
+    dnsConflictWarning: row.dnsConflictWarning ?? null,
+    auxDiagnosticPorts,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    currentState: currentState
-      ? {
-          status: currentState.status,
-          sourcePlanId: currentState.sourcePlanId,
-          lastBatchId: currentState.lastBatchId,
-          lastCheckedAt: currentState.lastCheckedAt,
-          lastValidCheckAt: currentState.lastValidCheckAt,
-          lastStatusChangedAt: currentState.lastStatusChangedAt,
-          ruleVersion: currentState.ruleVersion,
-          explanationText: currentState.explanationText,
-          evidenceSummary: normalizeEvidenceSummary(
-            parseJsonSafe(currentState.evidenceSummaryJson, null),
-          ),
-        }
-      : null,
+    currentState:
+      currentState && normalizedCurrentStatus && gfwFields
+        ? {
+            status: normalizedCurrentStatus,
+            gfwBlockScope: gfwFields.gfwBlockScope,
+            remediationHint: gfwFields.remediationHint,
+            sourcePlanId: currentState.sourcePlanId,
+            lastBatchId: currentState.lastBatchId,
+            lastCheckedAt: currentState.lastCheckedAt,
+            lastValidCheckAt: currentState.lastValidCheckAt,
+            lastStatusChangedAt: currentState.lastStatusChangedAt,
+            ruleVersion: currentState.ruleVersion,
+            explanationText: currentState.explanationText,
+            evidenceSummary: normalizeEvidenceSummary(
+              parseJsonSafe(currentState.evidenceSummaryJson, null),
+            ),
+          }
+        : null,
   };
 }
 
@@ -270,6 +475,14 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
       });
     }
 
+    const ipVersionOverride = body.ipVersionOverride ?? 'auto';
+    const auxPorts = normalizeAuxPorts(body.auxDiagnosticPorts ?? []);
+    const protoCols = computeInitialProtocolColumns({
+      host: ep.host,
+      ipVersionOverride,
+      nowMs,
+    });
+
     const id = `node_${crypto.randomUUID()}`;
     const inserted = await db
       .insert(nodes)
@@ -290,11 +503,24 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
         sourceStatus: 'active',
         manualOverrideJson: null,
         enabled: body.enabled ? 1 : 0,
+        ipVersionOverride: protoCols.ipVersionOverride,
+        detectedIpProtocol: protoCols.detectedIpProtocol,
+        ipProtocolSource: protoCols.ipProtocolSource,
+        dnsResolvedIpv4Json: protoCols.dnsResolvedIpv4Json,
+        dnsResolvedIpv6Json: protoCols.dnsResolvedIpv6Json,
+        dnsCheckedAt: protoCols.dnsCheckedAt,
+        dnsTtlExpiresAt: protoCols.dnsTtlExpiresAt,
+        dnsConflictWarning: protoCols.dnsConflictWarning,
+        auxDiagnosticPortsJson: JSON.stringify(auxPorts),
         createdAt: nowMs,
         updatedAt: nowMs,
       })
       .returning()
       .get();
+
+    if (c.env.CHECK_QUEUE && !isValidIpv4(ep.host) && !isValidIpv6(ep.host)) {
+      await enqueueDnsRefreshChunks(c.env.CHECK_QUEUE, [{ id, host: ep.host }]);
+    }
 
     await recordAuditLog(db, {
       action: 'node.created',
@@ -314,7 +540,12 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
     const body = await parseJsonBody(c, ImportNodesBodySchema);
     const nowMs = Date.now();
 
-    let rawEndpoints: ParsedEndpoint[] = [];
+    interface ImportEndpointWithMeta extends ParsedEndpoint {
+      ipVersionOverride?: IpVersionOverride;
+      auxDiagnosticPorts?: number[];
+    }
+
+    let rawEndpoints: ImportEndpointWithMeta[] = [];
     let strippedSecretCount = 0;
     let duplicateCount = 0;
     let format = 'endpoints';
@@ -337,6 +568,10 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
       warnings.push(...parsed.warnings);
     } else if (body.endpoints) {
       const built: ParsedEndpoint[] = [];
+      const metaByIdentity = new Map<
+        string,
+        { ipVersionOverride?: IpVersionOverride; auxDiagnosticPorts?: number[] }
+      >();
       for (const item of body.endpoints) {
         const ep = createParsedEndpoint({
           name: item.name,
@@ -353,10 +588,19 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
           warnings.push(`Skipped invalid endpoint: ${item.host}:${String(item.port)}`);
           continue;
         }
+        if (!metaByIdentity.has(ep.identityKey)) {
+          metaByIdentity.set(ep.identityKey, {
+            ipVersionOverride: item.ipVersionOverride,
+            auxDiagnosticPorts: item.auxDiagnosticPorts,
+          });
+        }
         built.push(ep);
       }
       const deduped = dedupeParsedEndpoints(built);
-      rawEndpoints = deduped.nodes;
+      rawEndpoints = deduped.nodes.map((ep) => ({
+        ...ep,
+        ...(metaByIdentity.get(ep.identityKey) ?? {}),
+      }));
       duplicateCount = deduped.duplicateCount;
     }
 
@@ -397,35 +641,53 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
     const toInsert = normalizedEndpoints.filter((ep) => !existingByIdentity.has(ep.identityKey));
     const skippedCount = normalizedEndpoints.length - toInsert.length;
     const insertedIds: string[] = [];
+    const insertedDomainTargets: Array<{ id: string; host: string }> = [];
 
     if (toInsert.length > 0) {
       const stmts = chunkArray(toInsert, D1_NODE_INSERT_CHUNK_SIZE).map((chunk) =>
         db
           .insert(nodes)
           .values(
-            chunk.map((ep) => ({
-              id: `node_${crypto.randomUUID()}`,
-              name: ep.name,
-              host: ep.host,
-              port: ep.port,
-              sni: ep.sni,
-              endpointKey: ep.endpointKey,
-              identityKey: ep.identityKey,
-              transportFamily: ep.transportFamily,
-              protocolHint: ep.protocolHint,
-              probeCapability: ep.probeCapability,
-              tagsJson: JSON.stringify(ep.tags ?? []),
-              groupName: ep.groupName ?? null,
-              sourceType: 'manual',
-              sourceStatus: 'active',
-              manualOverrideJson: null,
-              enabled: 1,
-              createdAt: nowMs,
-              updatedAt: nowMs,
-            })),
+            chunk.map((ep) => {
+              const protoCols = computeInitialProtocolColumns({
+                host: ep.host,
+                ipVersionOverride: ep.ipVersionOverride ?? 'auto',
+                nowMs,
+              });
+              const auxPorts = normalizeAuxPorts(ep.auxDiagnosticPorts ?? []);
+              return {
+                id: `node_${crypto.randomUUID()}`,
+                name: ep.name,
+                host: ep.host,
+                port: ep.port,
+                sni: ep.sni,
+                endpointKey: ep.endpointKey,
+                identityKey: ep.identityKey,
+                transportFamily: ep.transportFamily,
+                protocolHint: ep.protocolHint,
+                probeCapability: ep.probeCapability,
+                tagsJson: JSON.stringify(ep.tags ?? []),
+                groupName: ep.groupName ?? null,
+                sourceType: 'manual',
+                sourceStatus: 'active',
+                manualOverrideJson: null,
+                enabled: 1,
+                ipVersionOverride: protoCols.ipVersionOverride,
+                detectedIpProtocol: protoCols.detectedIpProtocol,
+                ipProtocolSource: protoCols.ipProtocolSource,
+                dnsResolvedIpv4Json: protoCols.dnsResolvedIpv4Json,
+                dnsResolvedIpv6Json: protoCols.dnsResolvedIpv6Json,
+                dnsCheckedAt: protoCols.dnsCheckedAt,
+                dnsTtlExpiresAt: protoCols.dnsTtlExpiresAt,
+                dnsConflictWarning: protoCols.dnsConflictWarning,
+                auxDiagnosticPortsJson: JSON.stringify(auxPorts),
+                createdAt: nowMs,
+                updatedAt: nowMs,
+              };
+            }),
           )
           .onConflictDoNothing({ target: nodes.identityKey })
-          .returning({ id: nodes.id }),
+          .returning({ id: nodes.id, host: nodes.host }),
       );
 
       for (const stmtChunk of chunkArray(stmts, 50)) {
@@ -435,10 +697,17 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
           for (const rows of results) {
             for (const row of rows) {
               insertedIds.push(row.id);
+              if (!isValidIpv4(row.host) && !isValidIpv6(row.host)) {
+                insertedDomainTargets.push({ id: row.id, host: row.host });
+              }
             }
           }
         }
       }
+    }
+
+    if (c.env.CHECK_QUEUE && insertedDomainTargets.length > 0) {
+      await enqueueDnsRefreshChunks(c.env.CHECK_QUEUE, insertedDomainTargets);
     }
 
     await recordAuditLog(db, {
@@ -464,6 +733,230 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
       format,
       warnings,
       insertedNodeIds: insertedIds,
+    });
+  });
+
+  app.post('/refresh-dns-batch', async (c) => {
+    const db = c.get('db');
+    const auth = c.get('auth')!;
+    const body = await parseJsonBody(c, RefreshDnsBatchBodySchema, { allowEmpty: true });
+    const nowMs = Date.now();
+    const runtime = await loadRuntimeSettingsDoc(db);
+
+    const targetRows: Array<typeof nodes.$inferSelect> = [];
+    if (body.nodeIds && body.nodeIds.length > 0) {
+      const uniqueIds = [...new Set(body.nodeIds)];
+      for (const idChunk of chunkArray(uniqueIds, D1_IN_CHUNK_SIZE)) {
+        const rows = await db.select().from(nodes).where(inArray(nodes.id, idChunk)).all();
+        targetRows.push(...rows);
+      }
+    } else {
+      const activeRows = await db
+        .select()
+        .from(nodes)
+        .where(and(eq(nodes.enabled, 1), eq(nodes.sourceStatus, 'active')))
+        .all();
+      targetRows.push(...activeRows);
+    }
+
+    const literalRows: Array<typeof nodes.$inferSelect> = [];
+    const domainRowsByHost = new Map<string, Array<typeof nodes.$inferSelect>>();
+    const uniqueDomainHosts: string[] = [];
+
+    for (const row of targetRows) {
+      const normHost = normalizeHost(row.host);
+      if (isValidIpv4(normHost) || isValidIpv6(normHost)) {
+        literalRows.push(row);
+      } else {
+        const existingBucket = domainRowsByHost.get(normHost);
+        if (existingBucket) {
+          existingBucket.push(row);
+        } else {
+          domainRowsByHost.set(normHost, [row]);
+          uniqueDomainHosts.push(normHost);
+        }
+      }
+    }
+
+    const budget = new SubrequestBudget(BATCH_DNS_SYNC_BUDGET);
+    function buildNodeDnsUpdateStmt(
+      nodeId: string,
+      resolved: ReturnType<typeof resolveNodeIpProtocolFromDoh>,
+    ) {
+      return db
+        .update(nodes)
+        .set({
+          detectedIpProtocol: resolved.detectedIpProtocol,
+          ipProtocolSource: resolved.ipProtocolSource,
+          dnsResolvedIpv4Json: JSON.stringify(resolved.ipv4Addresses),
+          dnsResolvedIpv6Json: JSON.stringify(resolved.ipv6Addresses),
+          dnsCheckedAt: resolved.checkedAt,
+          dnsTtlExpiresAt: resolved.ttlExpiresAt,
+          dnsConflictWarning: resolved.conflictWarning,
+          updatedAt: nowMs,
+        })
+        .where(eq(nodes.id, nodeId));
+    }
+    function buildNodeDnsFailurePreserveStmt(
+      nodeId: string,
+      warnMsg: string,
+      retryAt: number,
+    ) {
+      return db
+        .update(nodes)
+        .set({
+          dnsCheckedAt: nowMs,
+          dnsTtlExpiresAt: retryAt,
+          dnsConflictWarning: warnMsg,
+          updatedAt: nowMs,
+        })
+        .where(eq(nodes.id, nodeId));
+    }
+    const updateStmts: Array<
+      | ReturnType<typeof buildNodeDnsUpdateStmt>
+      | ReturnType<typeof buildNodeDnsFailurePreserveStmt>
+    > = [];
+
+    let refreshedCount = 0;
+    let refreshedHostCount = 0;
+    let failedCount = 0;
+    let failedHostCount = 0;
+
+    // Literal IPs resolve with 0 DoH subrequests
+    for (const row of literalRows) {
+      const dohResult = await queryDohRecords(row.host, {
+        endpoints: runtime.dohEndpoints,
+        budget,
+        timeoutMs: DEFAULT_DOH_TIMEOUT_MS,
+      });
+      const resolved = resolveNodeIpProtocolFromDoh(
+        {
+          host: row.host,
+          name: row.name,
+          tags: normalizeStringList(parseJsonSafe<unknown>(row.tagsJson, [])),
+          ipVersionOverride: normalizeOverrideValue(row.ipVersionOverride),
+        },
+        dohResult,
+        nowMs,
+        runtime.dnsCacheDefaultTtlSec,
+      );
+      updateStmts.push(buildNodeDnsUpdateStmt(row.id, resolved));
+      refreshedCount += 1;
+    }
+
+    // Up to 10 unique domain hosts synchronously within SubrequestBudget(20)
+    const deferredHosts: string[] = [];
+    for (let i = 0; i < uniqueDomainHosts.length; i += 1) {
+      const host = uniqueDomainHosts[i]!;
+      if (
+        refreshedHostCount + failedHostCount >= MAX_BATCH_DNS_SYNC_HOSTS ||
+        budget.remaining() < 2
+      ) {
+        deferredHosts.push(host);
+        continue;
+      }
+
+      const dohResult = await queryDohRecords(host, {
+        endpoints: runtime.dohEndpoints,
+        budget,
+        timeoutMs: DEFAULT_DOH_TIMEOUT_MS,
+      });
+      if (dohResult.budgetExhausted) {
+        deferredHosts.push(host);
+        continue;
+      }
+
+      const bucket = domainRowsByHost.get(host) ?? [];
+      if (!dohResult.ok) {
+        failedHostCount += 1;
+        const warnMsg = `DoH 刷新失败（${dohResult.error ?? 'unknown error'}），已保留上次有效解析缓存`;
+        const retryAt = nowMs + 300_000;
+        for (const row of bucket) {
+          failedCount += 1;
+          if (row.detectedIpProtocol !== 'unknown') {
+            updateStmts.push(buildNodeDnsFailurePreserveStmt(row.id, warnMsg, retryAt));
+          } else {
+            const resolved = resolveNodeIpProtocolFromDoh(
+              {
+                host: row.host,
+                name: row.name,
+                tags: normalizeStringList(parseJsonSafe<unknown>(row.tagsJson, [])),
+                ipVersionOverride: normalizeOverrideValue(row.ipVersionOverride),
+              },
+              dohResult,
+              nowMs,
+              runtime.dnsCacheDefaultTtlSec,
+            );
+            updateStmts.push(buildNodeDnsUpdateStmt(row.id, resolved));
+          }
+        }
+        continue;
+      }
+
+      refreshedHostCount += 1;
+      for (const row of bucket) {
+        const resolved = resolveNodeIpProtocolFromDoh(
+          {
+            host: row.host,
+            name: row.name,
+            tags: normalizeStringList(parseJsonSafe<unknown>(row.tagsJson, [])),
+            ipVersionOverride: normalizeOverrideValue(row.ipVersionOverride),
+          },
+          dohResult,
+          nowMs,
+          runtime.dnsCacheDefaultTtlSec,
+        );
+        updateStmts.push(buildNodeDnsUpdateStmt(row.id, resolved));
+        refreshedCount += 1;
+      }
+    }
+
+    for (const stmtChunk of chunkArray(updateStmts, 50)) {
+      const [first, ...rest] = stmtChunk;
+      if (first) {
+        await db.batch([first, ...rest]);
+      }
+    }
+
+    let queuedCount = 0;
+    let queuedHostCount = 0;
+    if (deferredHosts.length > 0 && c.env.CHECK_QUEUE) {
+      const deferredTargets = deferredHosts.flatMap((host) =>
+        (domainRowsByHost.get(host) ?? []).map((row) => ({ id: row.id, host: row.host })),
+      );
+      if (deferredTargets.length > 0) {
+        await enqueueDnsRefreshChunks(c.env.CHECK_QUEUE, deferredTargets, { force: true });
+        queuedCount = deferredTargets.length;
+        queuedHostCount = deferredHosts.length;
+      }
+    }
+
+    await recordAuditLog(db, {
+      action: 'node.dns_refreshed_batch',
+      actor: auth.actor,
+      targetType: 'node',
+      detail: {
+        totalTargets: targetRows.length,
+        refreshedCount,
+        failedCount,
+        queuedCount,
+        refreshedHostCount,
+        failedHostCount,
+        queuedHostCount,
+        subrequestsUsed: budget.used,
+      },
+      nowMs,
+    });
+
+    return ok(c, {
+      refreshedCount,
+      failedCount,
+      queuedCount,
+      totalTargets: targetRows.length,
+      refreshedHostCount,
+      failedHostCount,
+      queuedHostCount,
+      subrequestsUsed: budget.used,
     });
   });
 
@@ -575,6 +1068,8 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
         `${nodeRow.endpointKey}|${(nodeRow.sni ?? '').toLowerCase()}`,
       ]),
     ];
+    const auxPrefix = `aux:${nodeRow.endpointKey}|`;
+    const auxLikePattern = `${escapeLikePrefix(auxPrefix)}%`;
 
     // Indexed lookup via idx_nbs_node_time(node_id, created_at) avoids scanning probe_observations
     // and surfaces fresh manual check-now observations even when node_current_states is unpolluted.
@@ -604,35 +1099,53 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
           .where(
             and(
               eq(probeObservations.batchId, latestBatchId),
-              inArray(probeObservations.targetKey, targetKeys),
+              or(
+                inArray(probeObservations.targetKey, targetKeys),
+                sql`${probeObservations.targetKey} LIKE ${auxLikePattern} ESCAPE '\\'`,
+              ),
             ),
           )
           .orderBy(desc(probeObservations.observedAt))
-          .limit(100)
+          .limit(120)
           .all()
       : [];
 
+    const auxObservations = latestObservations.filter((obs) =>
+      obs.targetKey.startsWith(auxPrefix),
+    );
+
     return ok(c, {
       ...formatNodeRow(nodeRow, currentState ?? null),
-      planStates: planStateRows.map((r) => ({
-        planId: r.planState.planId,
-        planName: r.planName ?? null,
-        status: r.planState.status,
-        rawCandidateStatus: r.planState.rawCandidateStatus,
-        consecutiveAbnormalRounds: r.planState.consecutiveAbnormalRounds,
-        consecutiveHealthyRounds: r.planState.consecutiveHealthyRounds,
-        lastBatchId: r.planState.lastBatchId,
-        lastCheckedAt: r.planState.lastCheckedAt,
-        lastValidCheckAt: r.planState.lastValidCheckAt,
-        lastStatusChangedAt: r.planState.lastStatusChangedAt,
-        ruleVersion: r.planState.ruleVersion,
-        explanationText: r.planState.explanationText,
-        evidenceSummary: normalizeEvidenceSummary(
-          parseJsonSafe(r.planState.evidenceSummaryJson, null),
-        ),
-      })),
+      planStates: planStateRows.map((r) => {
+        const psStatus = normalizeNodeStatus(r.planState.status);
+        const psGfw = maskGfwBlockFields(
+          psStatus,
+          r.planState.gfwBlockScope,
+          r.planState.remediationHint,
+        );
+        return {
+          planId: r.planState.planId,
+          planName: r.planName ?? null,
+          status: psStatus,
+          gfwBlockScope: psGfw.gfwBlockScope,
+          remediationHint: psGfw.remediationHint,
+          rawCandidateStatus: r.planState.rawCandidateStatus,
+          consecutiveAbnormalRounds: r.planState.consecutiveAbnormalRounds,
+          consecutiveHealthyRounds: r.planState.consecutiveHealthyRounds,
+          lastBatchId: r.planState.lastBatchId,
+          lastCheckedAt: r.planState.lastCheckedAt,
+          lastValidCheckAt: r.planState.lastValidCheckAt,
+          lastStatusChangedAt: r.planState.lastStatusChangedAt,
+          ruleVersion: r.planState.ruleVersion,
+          explanationText: r.planState.explanationText,
+          evidenceSummary: normalizeEvidenceSummary(
+            parseJsonSafe(r.planState.evidenceSummaryJson, null),
+          ),
+        };
+      }),
       subscriptions: subLinkRows,
       latestObservations,
+      auxObservations,
     });
   });
 
@@ -750,6 +1263,82 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
       }
     }
 
+    const prevIpVersionOverride = normalizeOverrideValue(existing.ipVersionOverride);
+    let nextIpVersionOverride = prevIpVersionOverride;
+    if (body.ipVersionOverride !== undefined) {
+      nextIpVersionOverride = body.ipVersionOverride;
+      if (!body.clearManualOverrides) {
+        overridden.add('ipVersionOverride');
+      }
+    }
+
+    let nextAuxDiagnosticPortsJson = existing.auxDiagnosticPortsJson;
+    if (body.auxDiagnosticPorts !== undefined) {
+      nextAuxDiagnosticPortsJson = JSON.stringify(normalizeAuxPorts(body.auxDiagnosticPorts));
+      if (!body.clearManualOverrides) {
+        overridden.add('auxDiagnosticPorts');
+      }
+    }
+
+    const hostChanged = nextHost !== existing.host;
+    const overrideChanged = nextIpVersionOverride !== prevIpVersionOverride;
+
+    let nextDetectedIpProtocol = existing.detectedIpProtocol;
+    let nextIpProtocolSource = existing.ipProtocolSource;
+    let nextDnsResolvedIpv4Json = existing.dnsResolvedIpv4Json;
+    let nextDnsResolvedIpv6Json = existing.dnsResolvedIpv6Json;
+    let nextDnsCheckedAt = existing.dnsCheckedAt;
+    let nextDnsTtlExpiresAt = existing.dnsTtlExpiresAt;
+    let nextDnsConflictWarning = existing.dnsConflictWarning;
+
+    if (hostChanged) {
+      const protoCols = computeInitialProtocolColumns({
+        host: nextHost,
+        ipVersionOverride: nextIpVersionOverride,
+        nowMs,
+      });
+      nextDetectedIpProtocol = protoCols.detectedIpProtocol;
+      nextIpProtocolSource = protoCols.ipProtocolSource;
+      nextDnsResolvedIpv4Json = protoCols.dnsResolvedIpv4Json;
+      nextDnsResolvedIpv6Json = protoCols.dnsResolvedIpv6Json;
+      nextDnsCheckedAt = protoCols.dnsCheckedAt;
+      nextDnsTtlExpiresAt = protoCols.dnsTtlExpiresAt;
+      nextDnsConflictWarning = protoCols.dnsConflictWarning;
+    } else if (overrideChanged) {
+      const cachedV4 = normalizeStringList(parseJsonSafe<unknown>(existing.dnsResolvedIpv4Json, []));
+      const cachedV6 = normalizeStringList(parseJsonSafe<unknown>(existing.dnsResolvedIpv6Json, []));
+      const isLiteralHost = isValidIpv4(nextHost) || isValidIpv6(nextHost);
+
+      if (isLiteralHost || cachedV4.length > 0 || cachedV6.length > 0) {
+        const recomputed = resolveNodeIpProtocolFromDoh(
+          {
+            host: nextHost,
+            name: nextName,
+            tags: normalizeStringList(parseJsonSafe<unknown>(nextTagsJson, [])),
+            ipVersionOverride: nextIpVersionOverride,
+          },
+          {
+            ok: true,
+            ipv4: cachedV4,
+            ipv6: cachedV6,
+            minTtlSec: null,
+          },
+          existing.dnsCheckedAt ?? nowMs,
+        );
+        nextDetectedIpProtocol = recomputed.detectedIpProtocol;
+        nextIpProtocolSource = recomputed.ipProtocolSource;
+        nextDnsConflictWarning = recomputed.conflictWarning;
+      } else if (nextIpVersionOverride !== 'auto') {
+        nextDetectedIpProtocol = mapOverrideToProtocol(nextIpVersionOverride);
+        nextIpProtocolSource = 'manual_override';
+        nextDnsConflictWarning = null;
+      } else {
+        nextDetectedIpProtocol = 'unknown';
+        nextIpProtocolSource = 'unknown';
+        nextDnsConflictWarning = null;
+      }
+    }
+
     const nextManualOverrideJson =
       overridden.size > 0 ? JSON.stringify([...overridden].sort()) : null;
 
@@ -768,12 +1357,25 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
         tagsJson: nextTagsJson,
         groupName: nextGroupName,
         enabled: nextEnabled,
+        ipVersionOverride: nextIpVersionOverride,
+        detectedIpProtocol: nextDetectedIpProtocol,
+        ipProtocolSource: nextIpProtocolSource,
+        dnsResolvedIpv4Json: nextDnsResolvedIpv4Json,
+        dnsResolvedIpv6Json: nextDnsResolvedIpv6Json,
+        dnsCheckedAt: nextDnsCheckedAt,
+        dnsTtlExpiresAt: nextDnsTtlExpiresAt,
+        dnsConflictWarning: nextDnsConflictWarning,
+        auxDiagnosticPortsJson: nextAuxDiagnosticPortsJson,
         manualOverrideJson: nextManualOverrideJson,
         updatedAt: nowMs,
       })
       .where(eq(nodes.id, id))
       .returning()
       .get();
+
+    if (hostChanged && c.env.CHECK_QUEUE && !isValidIpv4(nextHost) && !isValidIpv6(nextHost)) {
+      await enqueueDnsRefreshChunks(c.env.CHECK_QUEUE, [{ id, host: nextHost }], { force: true });
+    }
 
     const currentState = await db
       .select()
@@ -815,6 +1417,89 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
     });
 
     return ok(c, { deleted: true, id });
+  });
+
+  app.post('/:id/refresh-dns', async (c) => {
+    const db = c.get('db');
+    const auth = c.get('auth')!;
+    const id = c.req.param('id');
+    const nowMs = Date.now();
+
+    const nodeRow = await db.select().from(nodes).where(eq(nodes.id, id)).get();
+    if (!nodeRow) {
+      throw new ApiError(404, 'NOT_FOUND', `Node not found: ${id}`);
+    }
+
+    const runtime = await loadRuntimeSettingsDoc(db);
+    const budget = new SubrequestBudget(SINGLE_DNS_SYNC_BUDGET);
+    const dohResult = await queryDohRecords(nodeRow.host, {
+      endpoints: runtime.dohEndpoints,
+      budget,
+      timeoutMs: DEFAULT_DOH_TIMEOUT_MS,
+    });
+
+    const resolved = resolveNodeIpProtocolFromDoh(
+      {
+        host: nodeRow.host,
+        name: nodeRow.name,
+        tags: normalizeStringList(parseJsonSafe<unknown>(nodeRow.tagsJson, [])),
+        ipVersionOverride: normalizeOverrideValue(nodeRow.ipVersionOverride),
+      },
+      dohResult,
+      nowMs,
+      runtime.dnsCacheDefaultTtlSec,
+    );
+
+    const updated = await db
+      .update(nodes)
+      .set({
+        detectedIpProtocol: resolved.detectedIpProtocol,
+        ipProtocolSource: resolved.ipProtocolSource,
+        dnsResolvedIpv4Json: JSON.stringify(resolved.ipv4Addresses),
+        dnsResolvedIpv6Json: JSON.stringify(resolved.ipv6Addresses),
+        dnsCheckedAt: resolved.checkedAt,
+        dnsTtlExpiresAt: resolved.ttlExpiresAt,
+        dnsConflictWarning: resolved.conflictWarning,
+        updatedAt: nowMs,
+      })
+      .where(eq(nodes.id, id))
+      .returning()
+      .get();
+
+    const currentState = await db
+      .select()
+      .from(nodeCurrentStates)
+      .where(eq(nodeCurrentStates.nodeId, id))
+      .get();
+
+    await recordAuditLog(db, {
+      action: 'node.dns_refreshed',
+      actor: auth.actor,
+      targetType: 'node',
+      targetId: id,
+      detail: {
+        detectedIpProtocol: resolved.detectedIpProtocol,
+        ipProtocolSource: resolved.ipProtocolSource,
+        dohOk: dohResult.ok,
+        subrequestsUsed: budget.used,
+      },
+      nowMs,
+    });
+
+    return ok(c, {
+      node: formatNodeRow(updated!, currentState ?? null),
+      dohOk: dohResult.ok,
+      dohEndpoint: dohResult.endpoint ?? null,
+      dohError: dohResult.error ?? null,
+      subrequestsUsed: budget.used,
+      detectedIpProtocol: resolved.detectedIpProtocol,
+      ipProtocolSource: resolved.ipProtocolSource,
+      dnsResolvedIpv4: resolved.ipv4Addresses,
+      dnsResolvedIpv6: resolved.ipv6Addresses,
+      dnsCheckedAt: resolved.checkedAt,
+      dnsTtlExpiresAt: resolved.ttlExpiresAt,
+      dnsConflictWarning: resolved.conflictWarning,
+    });
   });
 
   app.post('/:id/check-now', async (c) => {
@@ -901,19 +1586,25 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
 
     return ok(c, {
       nodeId: id,
-      summaries: summaries.map((s) => ({
-        id: s.id,
-        batchId: s.batchId,
-        planId: s.planId,
-        status: s.status,
-        ruleVersion: s.ruleVersion,
-        cnTcpSuccessRate: s.cnTcpSuccessRate,
-        overseasTcpSuccessRate: s.overseasTcpSuccessRate,
-        avgRttMs: s.avgRttMs,
-        explanationText: s.explanationText,
-        evidenceSummary: normalizeEvidenceSummary(parseJsonSafe(s.evidenceSummaryJson, null)),
-        createdAt: s.createdAt,
-      })),
+      summaries: summaries.map((s) => {
+        const sStatus = normalizeNodeStatus(s.status);
+        const sGfw = maskGfwBlockFields(sStatus, s.gfwBlockScope, s.remediationHint);
+        return {
+          id: s.id,
+          batchId: s.batchId,
+          planId: s.planId,
+          status: sStatus,
+          gfwBlockScope: sGfw.gfwBlockScope,
+          remediationHint: sGfw.remediationHint,
+          ruleVersion: s.ruleVersion,
+          cnTcpSuccessRate: s.cnTcpSuccessRate,
+          overseasTcpSuccessRate: s.overseasTcpSuccessRate,
+          avgRttMs: s.avgRttMs,
+          explanationText: s.explanationText,
+          evidenceSummary: normalizeEvidenceSummary(parseJsonSafe(s.evidenceSummaryJson, null)),
+          createdAt: s.createdAt,
+        };
+      }),
       dailyStats,
     });
   });

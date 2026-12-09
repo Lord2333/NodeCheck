@@ -1,9 +1,27 @@
-import type { NodeStatus } from '@nodecheck/shared';
 import {
+  normalizeNodeStatus,
+  type GfwBlockScope,
+  type IpProtocol,
+  type NodeStatus,
+} from '@nodecheck/shared';
+import {
+  GFW_BLOCK_SCOPE_LABELS,
   NODE_STATUS_LABELS,
   NODE_STATUS_SEVERITY,
+  PROBE_GROUP_LABELS,
+  getGfwBlockScopeSeverity,
   isAbnormalNodeStatus,
+  normalizeGfwBlockScope,
+  type VerdictEvidenceSummary,
 } from '../engine/rollup';
+import type { BlockScopeEscalationKind } from '../engine/verdict';
+
+export const IP_PROTOCOL_LABELS: Readonly<Record<IpProtocol, string>> = {
+  ipv4: 'IPv4',
+  ipv6: 'IPv6',
+  dual_stack: '双栈',
+  unknown: '未知',
+};
 
 export type ContentMode = 'abnormal_only' | 'all_nodes';
 export type AggregationMode = 'batch_summary' | 'per_node';
@@ -46,6 +64,12 @@ export interface BatchNodeResultInput {
   status: NodeStatus;
   prevStatus?: NodeStatus | null;
   statusChanged: boolean;
+  gfwBlockScope?: GfwBlockScope;
+  prevGfwBlockScope?: GfwBlockScope | null;
+  remediationHint?: string | null;
+  ipProtocol?: IpProtocol | null;
+  blockScopeEscalationKind?: BlockScopeEscalationKind;
+  cnLatencySummary?: string | null;
   explanationText?: string | null;
   cnTcpSuccessRate?: number | null;
   overseasTcpSuccessRate?: number | null;
@@ -128,6 +152,10 @@ export interface MorningDigestSourceEntry {
   port?: number;
   status?: NodeStatus;
   prevStatus?: NodeStatus | null;
+  gfwBlockScope?: GfwBlockScope;
+  remediationHint?: string | null;
+  ipProtocol?: IpProtocol | null;
+  cnLatencySummary?: string | null;
   explanationText?: string | null;
   suppressedAt: number;
   morningDigestEligible?: boolean;
@@ -247,31 +275,103 @@ function deduplicateChannelIds(channelIds: readonly string[]): string[] {
 }
 
 function isRecoveryTransition(node: BatchNodeResultInput): boolean {
-  if (node.status !== 'healthy') {
+  const status = normalizeNodeStatus(node.status);
+  if (status !== 'healthy') {
     return false;
   }
   if (node.prevStatus != null) {
-    return isAbnormalNodeStatus(node.prevStatus);
+    return isAbnormalNodeStatus(normalizeNodeStatus(node.prevStatus));
   }
   return node.statusChanged === true;
 }
 
 function isSeverityEscalation(node: BatchNodeResultInput): boolean {
-  if (!isAbnormalNodeStatus(node.status)) {
+  const status = normalizeNodeStatus(node.status);
+  if (!isAbnormalNodeStatus(status)) {
     return false;
   }
-  if (node.prevStatus == null || !isAbnormalNodeStatus(node.prevStatus)) {
+  if (node.prevStatus == null) {
     return false;
   }
-  return NODE_STATUS_SEVERITY[node.status] > NODE_STATUS_SEVERITY[node.prevStatus];
+  const prevStatus = normalizeNodeStatus(node.prevStatus);
+  if (!isAbnormalNodeStatus(prevStatus)) {
+    return false;
+  }
+  return NODE_STATUS_SEVERITY[status] > NODE_STATUS_SEVERITY[prevStatus];
+}
+
+export function canStatusCarryGfwBlockScope(status: NodeStatus | string | null | undefined): boolean {
+  if (!status) {
+    return false;
+  }
+  return isAbnormalNodeStatus(normalizeNodeStatus(status));
+}
+
+export function maskGfwBlockScopeForStatus(
+  status: NodeStatus | string | null | undefined,
+  scope: GfwBlockScope | string | null | undefined,
+): GfwBlockScope {
+  return canStatusCarryGfwBlockScope(status) ? normalizeGfwBlockScope(scope) : 'none';
+}
+
+export function maskRemediationHintForStatus(
+  status: NodeStatus | string | null | undefined,
+  hint: string | null | undefined,
+): string | null {
+  if (!canStatusCarryGfwBlockScope(status)) {
+    return null;
+  }
+  const trimmed = hint?.trim() ?? '';
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function formatStatusLabelWithScope(status: NodeStatus, scope: GfwBlockScope): string {
+  if (scope === 'none') {
+    return NODE_STATUS_LABELS[status];
+  }
+  if (status === 'gfw_blocked') {
+    return GFW_BLOCK_SCOPE_LABELS[scope];
+  }
+  return `${NODE_STATUS_LABELS[status]}（${GFW_BLOCK_SCOPE_LABELS[scope]}）`;
+}
+
+export function resolveBlockScopeEscalationKind(
+  node: Pick<
+    BatchNodeResultInput,
+    'status' | 'prevStatus' | 'gfwBlockScope' | 'prevGfwBlockScope' | 'blockScopeEscalationKind'
+  >,
+): BlockScopeEscalationKind {
+  const status = normalizeNodeStatus(node.status);
+  if (!canStatusCarryGfwBlockScope(status)) {
+    return 'none';
+  }
+  if (node.blockScopeEscalationKind && node.blockScopeEscalationKind !== 'none') {
+    return node.blockScopeEscalationKind;
+  }
+  const prevStatus = node.prevStatus != null ? normalizeNodeStatus(node.prevStatus) : null;
+  if (prevStatus === status && node.prevGfwBlockScope != null) {
+    const prevScope = maskGfwBlockScopeForStatus(prevStatus, node.prevGfwBlockScope);
+    const currScope = maskGfwBlockScopeForStatus(status, node.gfwBlockScope);
+    if (prevScope === 'port_blocked' && currScope === 'ip_blocked') {
+      return 'port_to_ip';
+    }
+    if (
+      (prevScope === 'indeterminate_icmp_disabled' || prevScope === 'none') &&
+      (currScope === 'port_blocked' || currScope === 'ip_blocked')
+    ) {
+      return 'indeterminate_to_resolved';
+    }
+  }
+  return 'none';
 }
 
 function isNewIncident(node: BatchNodeResultInput): boolean {
-  if (!isAbnormalNodeStatus(node.status)) {
+  const status = normalizeNodeStatus(node.status);
+  if (!isAbnormalNodeStatus(status)) {
     return false;
   }
   if (node.prevStatus != null) {
-    return !isAbnormalNodeStatus(node.prevStatus);
+    return !isAbnormalNodeStatus(normalizeNodeStatus(node.prevStatus));
   }
   return node.statusChanged === true;
 }
@@ -300,27 +400,96 @@ function indexLatestSentFaultLogs(
   return latestByKey;
 }
 
+/**
+ * Formats CN 3-ISP (电信 / 联通 / 移动) TCP latency summary from normalized `VerdictEvidenceSummary`.
+ */
+export function formatCnLatencySummary(
+  evidence: VerdictEvidenceSummary | null | undefined,
+): string | null {
+  if (!evidence?.groups) {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const group of ['cn_ct', 'cn_cu', 'cn_cm'] as const) {
+    const stats = evidence.groups[group];
+    if (!stats || stats.total <= 0) {
+      continue;
+    }
+    const label = PROBE_GROUP_LABELS[group];
+    const v4 = stats.byIpVersion?.v4;
+    const v6 = stats.byIpVersion?.v6;
+    if (v4 && v6 && v4.state !== v6.state) {
+      const v4Text =
+        v4.state === 'group_ok'
+          ? v4.avgRttMs !== null
+            ? `v4 ${Math.round(v4.avgRttMs)}ms`
+            : 'v4正常'
+          : 'v4断';
+      const v6Text =
+        v6.state === 'group_ok'
+          ? v6.avgRttMs !== null
+            ? `v6 ${Math.round(v6.avgRttMs)}ms`
+            : 'v6正常'
+          : 'v6断';
+      parts.push(`${label} ${v4Text}/${v6Text}`);
+    } else if (stats.state === 'group_ok') {
+      parts.push(stats.avgRttMs !== null ? `${label} ${Math.round(stats.avgRttMs)}ms` : `${label} 正常`);
+    } else {
+      parts.push(`${label} 超时`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' / ') : null;
+}
+
+function formatGfwBlockScopeLabel(scope: GfwBlockScope | null | undefined): string {
+  const normalized = normalizeGfwBlockScope(scope);
+  return normalized === 'none' ? '' : GFW_BLOCK_SCOPE_LABELS[normalized];
+}
+
 function formatNodeDisplayName(node: BatchNodeResultInput): string {
   const base = node.nodeName?.trim() || node.nodeId;
+  const protoSuffix =
+    node.ipProtocol && node.ipProtocol !== 'unknown'
+      ? ` [${IP_PROTOCOL_LABELS[node.ipProtocol]}]`
+      : '';
   if (node.host && node.port != null) {
-    return `${base} (${node.host}:${node.port})`;
+    return `${base} (${node.host}:${node.port})${protoSuffix}`;
   }
   if (node.host) {
-    return `${base} (${node.host})`;
+    return `${base} (${node.host})${protoSuffix}`;
   }
-  return base;
+  return `${base}${protoSuffix}`;
 }
 
 function formatNodeLine(node: BatchNodeResultInput): string {
   const name = formatNodeDisplayName(node);
-  const statusLabel = NODE_STATUS_LABELS[node.status];
-  const transition =
-    node.statusChanged && node.prevStatus != null && node.prevStatus !== node.status
-      ? `${NODE_STATUS_LABELS[node.prevStatus]} -> ${statusLabel}`
-      : statusLabel;
+  const status = normalizeNodeStatus(node.status);
+  const prevStatus = node.prevStatus != null ? normalizeNodeStatus(node.prevStatus) : null;
+  const currScope = maskGfwBlockScopeForStatus(status, node.gfwBlockScope);
+  const prevScope = maskGfwBlockScopeForStatus(prevStatus, node.prevGfwBlockScope);
+  const currLabel = formatStatusLabelWithScope(status, currScope);
+
+  let transition: string;
+  if (node.statusChanged && prevStatus != null && prevStatus !== status) {
+    const prevLabel = formatStatusLabelWithScope(prevStatus, prevScope);
+    transition = `${prevLabel} -> ${currLabel}`;
+  } else if (prevScope !== 'none' && currScope !== 'none' && prevScope !== currScope) {
+    transition = `${formatStatusLabelWithScope(status, prevScope)} -> ${currLabel}`;
+  } else {
+    transition = currLabel;
+  }
+
   const parts = [`- ${name}: ${transition}`];
-  if (node.explanationText && node.explanationText.trim().length > 0) {
-    parts.push(node.explanationText.trim());
+  if (node.cnLatencySummary && node.cnLatencySummary.trim().length > 0) {
+    parts.push(`三网延迟：${node.cnLatencySummary.trim()}`);
+  }
+  const explanation = node.explanationText?.trim() ?? '';
+  if (explanation.length > 0) {
+    parts.push(explanation);
+  }
+  const hint = maskRemediationHintForStatus(status, node.remediationHint) ?? '';
+  if (hint.length > 0 && !explanation.includes(hint)) {
+    parts.push(`建议：${hint}`);
   }
   return parts.join(' | ');
 }
@@ -328,13 +497,11 @@ function formatNodeLine(node: BatchNodeResultInput): string {
 function computeSeverity(nodes: readonly BatchNodeResultInput[]): NotificationSeverity {
   let maxSev: NotificationSeverity = 'info';
   for (const node of nodes) {
-    if (
-      node.status === 'endpoint_unreachable' ||
-      node.status === 'suspected_cross_border_restricted'
-    ) {
+    const status = normalizeNodeStatus(node.status);
+    if (status === 'endpoint_unreachable' || status === 'gfw_blocked') {
       return 'critical';
     }
-    if (node.status === 'partial_degraded') {
+    if (status === 'partial_degraded') {
       maxSev = 'warning';
     }
   }
@@ -344,11 +511,94 @@ function computeSeverity(nodes: readonly BatchNodeResultInput[]): NotificationSe
 function computeHighestStatus(nodes: readonly BatchNodeResultInput[]): NodeStatus {
   let winner: NodeStatus = 'healthy';
   for (const node of nodes) {
-    if (NODE_STATUS_SEVERITY[node.status] > NODE_STATUS_SEVERITY[winner]) {
-      winner = node.status;
+    const status = normalizeNodeStatus(node.status);
+    if (NODE_STATUS_SEVERITY[status] > NODE_STATUS_SEVERITY[winner]) {
+      winner = status;
     }
   }
   return winner;
+}
+
+function pickLeadNode(nodes: readonly BatchNodeResultInput[]): BatchNodeResultInput | undefined {
+  let winner: BatchNodeResultInput | undefined;
+  for (const node of nodes) {
+    if (!winner) {
+      winner = node;
+      continue;
+    }
+    const sevDiff =
+      NODE_STATUS_SEVERITY[normalizeNodeStatus(node.status)] -
+      NODE_STATUS_SEVERITY[normalizeNodeStatus(winner.status)];
+    if (sevDiff > 0) {
+      winner = node;
+    } else if (
+      sevDiff === 0 &&
+      getGfwBlockScopeSeverity(maskGfwBlockScopeForStatus(node.status, node.gfwBlockScope)) >
+        getGfwBlockScopeSeverity(maskGfwBlockScopeForStatus(winner.status, winner.gfwBlockScope))
+    ) {
+      winner = node;
+    }
+  }
+  return winner;
+}
+
+function buildNodeTemplateVarFields(
+  node: BatchNodeResultInput | undefined,
+): Record<string, string | number | boolean | null> {
+  if (!node) {
+    return {
+      gfwBlockScope: 'none',
+      gfwBlockScopeLabel: '',
+      remediationHint: '',
+      ipProtocol: '',
+      ipProtocolLabel: '',
+      cnLatencySummary: '',
+      'node.id': '',
+      'node.name': '',
+      'node.host': '',
+      'node.port': null,
+      'node.status': '',
+      'node.statusLabel': '',
+      'node.gfwBlockScope': 'none',
+      'node.gfwBlockScopeLabel': '',
+      'node.remediationHint': '',
+      'node.ipProtocol': '',
+      'node.ipProtocolLabel': '',
+      'node.cnLatencySummary': '',
+      'node.explanation': '',
+    };
+  }
+  const status = normalizeNodeStatus(node.status);
+  const statusLabel = NODE_STATUS_LABELS[status];
+  const scope = maskGfwBlockScopeForStatus(status, node.gfwBlockScope);
+  const scopeLabel = formatGfwBlockScopeLabel(scope);
+  const remediationHint = maskRemediationHintForStatus(status, node.remediationHint) ?? '';
+  const ipProtocol = node.ipProtocol ?? '';
+  const ipProtocolLabel = node.ipProtocol ? IP_PROTOCOL_LABELS[node.ipProtocol] : '';
+  const cnLatencySummary = node.cnLatencySummary?.trim() ?? '';
+  const explanation = node.explanationText ?? '';
+
+  return {
+    gfwBlockScope: scope,
+    gfwBlockScopeLabel: scopeLabel,
+    remediationHint,
+    ipProtocol,
+    ipProtocolLabel,
+    cnLatencySummary,
+    'node.id': node.nodeId,
+    'node.name': node.nodeName ?? node.nodeId,
+    'node.host': node.host ?? '',
+    'node.port': node.port ?? null,
+    'node.status': status,
+    'node.statusLabel': statusLabel,
+    'node.gfwBlockScope': scope,
+    'node.gfwBlockScopeLabel': scopeLabel,
+    'node.remediationHint': remediationHint,
+    'node.ipProtocol': ipProtocol,
+    'node.ipProtocolLabel': ipProtocolLabel,
+    'node.cnLatencySummary': cnLatencySummary,
+    'node.explanation': explanation,
+  };
 }
 
 function buildPerNodeDispatch(
@@ -358,12 +608,15 @@ function buildPerNodeDispatch(
   nowMs: number,
 ): NotificationDispatchPlan {
   const displayName = formatNodeDisplayName(node);
-  const statusLabel = NODE_STATUS_LABELS[node.status];
+  const status = normalizeNodeStatus(node.status);
+  const statusLabel = NODE_STATUS_LABELS[status];
+  const scope = maskGfwBlockScopeForStatus(status, node.gfwBlockScope);
+  const titleStatusLabel = formatStatusLabelWithScope(status, scope);
   const isRecovery = alertType === 'recovery';
   const title = isRecovery
     ? `NodeCheck 节点恢复：${node.nodeName?.trim() || node.nodeId}`
-    : isAbnormalNodeStatus(node.status)
-      ? `NodeCheck 节点告警：${node.nodeName?.trim() || node.nodeId} (${statusLabel})`
+    : isAbnormalNodeStatus(status)
+      ? `NodeCheck 节点告警：${node.nodeName?.trim() || node.nodeId} (${titleStatusLabel})`
       : `NodeCheck 节点巡检：${node.nodeName?.trim() || node.nodeId} (${statusLabel})`;
 
   const lines = [formatNodeLine(node)];
@@ -401,14 +654,15 @@ function buildPerNodeDispatch(
       nodeDisplayName: displayName,
       host: node.host ?? null,
       port: node.port ?? null,
-      status: node.status,
+      status,
       statusLabel,
       prevStatus: node.prevStatus ?? null,
       explanation: node.explanationText ?? '',
       nodeCount: 1,
-      abnormalCount: isAbnormalNodeStatus(node.status) ? 1 : 0,
-      healthyCount: node.status === 'healthy' ? 1 : 0,
+      abnormalCount: isAbnormalNodeStatus(status) ? 1 : 0,
+      healthyCount: status === 'healthy' ? 1 : 0,
       recoveryCount: isRecovery ? 1 : 0,
+      ...buildNodeTemplateVarFields(node),
     },
     createdAt: nowMs,
   };
@@ -425,9 +679,10 @@ function buildBatchSummaryDispatch(
   let healthyCount = 0;
   let recoveryCount = 0;
   for (const node of nodes) {
-    if (isAbnormalNodeStatus(node.status)) {
+    const status = normalizeNodeStatus(node.status);
+    if (isAbnormalNodeStatus(status)) {
       abnormalCount += 1;
-    } else if (node.status === 'healthy') {
+    } else if (status === 'healthy') {
       healthyCount += 1;
       if (isRecoveryTransition(node)) {
         recoveryCount += 1;
@@ -436,6 +691,8 @@ function buildBatchSummaryDispatch(
   }
 
   const first = nodes[0];
+  const leadNode =
+    pickLeadNode(triggeredCandidates.map((c) => c.node)) ?? pickLeadNode(nodes);
   const planName = first?.planName ?? null;
   const planPrefix = planName ? `[${planName}] ` : '';
   const title =
@@ -485,6 +742,7 @@ function buildBatchSummaryDispatch(
       abnormalCount,
       healthyCount,
       recoveryCount,
+      ...buildNodeTemplateVarFields(leadNode),
     },
     createdAt: nowMs,
   };
@@ -514,7 +772,9 @@ export function evaluateNotificationPolicyDetailed(
   }
 
   // Spec Section 7.3: check_error_indeterminate and unsupported_protocol NEVER trigger node alerts.
-  const alertableNodes = batchResults.filter((n) => !isNonAlertNodeStatus(n.status));
+  const alertableNodes = batchResults.filter(
+    (n) => !isNonAlertNodeStatus(normalizeNodeStatus(n.status)),
+  );
   if (alertableNodes.length === 0) {
     return { dispatches: [], suppressed: [] };
   }
@@ -537,9 +797,13 @@ export function evaluateNotificationPolicyDetailed(
     const eligibleCandidates: TriggeredNodeCandidate[] = [];
 
     for (const node of alertableNodes) {
-      const abnormal = isAbnormalNodeStatus(node.status);
+      const normalizedStatus = normalizeNodeStatus(node.status);
+      const abnormal = isAbnormalNodeStatus(normalizedStatus);
       const recovery = isRecoveryTransition(node);
-      const escalation = isSeverityEscalation(node);
+      const scopeEscalationKind = resolveBlockScopeEscalationKind(node);
+      const isPortToIpEscalation = scopeEscalationKind === 'port_to_ip';
+      const isIndeterminateToResolved = scopeEscalationKind === 'indeterminate_to_resolved';
+      const escalation = isSeverityEscalation(node) || isPortToIpEscalation;
       const incident = isNewIncident(node);
       const lastFaultSentAt = latestFaultSentByKey.get(`${channelId}|${node.nodeId}`);
       const elapsedSinceLastFaultMs =
@@ -570,7 +834,10 @@ export function evaluateNotificationPolicyDetailed(
         if (recovery) {
           triggered = true;
           alertType = 'recovery';
-        } else if (abnormal && node.statusChanged) {
+        } else if (
+          abnormal &&
+          (node.statusChanged || isPortToIpEscalation || isIndeterminateToResolved)
+        ) {
           triggered = true;
           alertType = 'node_result';
         } else if (repeatReminderDue) {
@@ -581,7 +848,7 @@ export function evaluateNotificationPolicyDetailed(
           alertType = 'node_result';
         }
       } else {
-        // incident_and_recovery
+        // incident_and_recovery: port_blocked -> ip_blocked is a severity escalation!
         if (recovery) {
           triggered = true;
           alertType = 'recovery';
@@ -596,7 +863,9 @@ export function evaluateNotificationPolicyDetailed(
       }
 
       // Step 2: Per-(nodeId, channelId) fault cooldown check
-      // Recovery, severity escalation, repeat reminders, and all_nodes+every_run periodic reports bypass fault cooldown.
+      // Recovery, severity escalation (including port_blocked -> ip_blocked), repeat reminders,
+      // and all_nodes+every_run periodic reports bypass fault cooldown;
+      // indeterminate_icmp_disabled -> resolved respects cooldownMin.
       if (
         !isAllNodesPeriodicReport &&
         abnormal &&
@@ -714,6 +983,10 @@ export function buildMorningDigest(
     host?: string;
     port?: number;
     status: NodeStatus;
+    gfwBlockScope: GfwBlockScope;
+    remediationHint?: string | null;
+    ipProtocol?: IpProtocol | null;
+    cnLatencySummary?: string | null;
     explanationText?: string | null;
     count: number;
     latestAt: number;
@@ -724,7 +997,19 @@ export function buildMorningDigest(
     const node = entry.node;
     const nodeId = entry.nodeId ?? node?.nodeId ?? null;
     const key = nodeId ?? `unknown_${grouped.size}`;
-    const status: NodeStatus = node?.status ?? entry.status ?? 'endpoint_unreachable';
+    const status: NodeStatus = normalizeNodeStatus(
+      node?.status ?? entry.status ?? 'endpoint_unreachable',
+    );
+    const gfwBlockScope = maskGfwBlockScopeForStatus(
+      status,
+      node?.gfwBlockScope ?? entry.gfwBlockScope,
+    );
+    const remediationHint = maskRemediationHintForStatus(
+      status,
+      node?.remediationHint ?? entry.remediationHint,
+    );
+    const ipProtocol = node?.ipProtocol ?? entry.ipProtocol ?? null;
+    const cnLatencySummary = node?.cnLatencySummary ?? entry.cnLatencySummary ?? null;
     const nodeName = node?.nodeName ?? entry.nodeName ?? nodeId ?? '未知节点';
     const host = node?.host ?? entry.host;
     const port = node?.port ?? entry.port;
@@ -739,6 +1024,10 @@ export function buildMorningDigest(
         host,
         port,
         status,
+        gfwBlockScope,
+        remediationHint,
+        ipProtocol,
+        cnLatencySummary,
         explanationText,
         count: 1,
         latestAt: entry.suppressedAt,
@@ -748,6 +1037,10 @@ export function buildMorningDigest(
       if (entry.suppressedAt >= existing.latestAt) {
         existing.latestAt = entry.suppressedAt;
         existing.status = status;
+        existing.gfwBlockScope = gfwBlockScope;
+        existing.remediationHint = remediationHint;
+        existing.ipProtocol = ipProtocol;
+        existing.cnLatencySummary = cnLatencySummary;
         existing.nodeName = nodeName;
         existing.host = host;
         existing.port = port;
@@ -756,30 +1049,44 @@ export function buildMorningDigest(
     }
   }
 
-  const items = [...grouped.values()].sort(
-    (a, b) => NODE_STATUS_SEVERITY[b.status] - NODE_STATUS_SEVERITY[a.status],
-  );
+  const items = [...grouped.values()].sort((a, b) => {
+    const sevDiff = NODE_STATUS_SEVERITY[b.status] - NODE_STATUS_SEVERITY[a.status];
+    if (sevDiff !== 0) return sevDiff;
+    return getGfwBlockScopeSeverity(b.gfwBlockScope) - getGfwBlockScopeSeverity(a.gfwBlockScope);
+  });
   const nowMs = opts?.nowMs ?? Math.max(...items.map((i) => i.latestAt));
   const title = `NodeCheck 早间汇总（夜间共抑制 ${quietEntries.length} 条，涉及 ${items.length} 个节点）`;
   const lines = items.map((item) => {
+    const protoSuffix =
+      item.ipProtocol && item.ipProtocol !== 'unknown'
+        ? ` [${IP_PROTOCOL_LABELS[item.ipProtocol]}]`
+        : '';
     const endpoint =
       item.host && item.port != null
-        ? `${item.nodeName} (${item.host}:${item.port})`
+        ? `${item.nodeName} (${item.host}:${item.port})${protoSuffix}`
         : item.host
-          ? `${item.nodeName} (${item.host})`
-          : item.nodeName;
-    const label = NODE_STATUS_LABELS[item.status];
+          ? `${item.nodeName} (${item.host})${protoSuffix}`
+          : `${item.nodeName}${protoSuffix}`;
+    const maskedScope = maskGfwBlockScopeForStatus(item.status, item.gfwBlockScope);
+    const label = formatStatusLabelWithScope(item.status, maskedScope);
     const parts = [`- ${endpoint}: ${label}（夜间触发 ${item.count} 次）`];
-    if (item.explanationText && item.explanationText.trim().length > 0) {
-      parts.push(item.explanationText.trim());
+    if (item.cnLatencySummary && item.cnLatencySummary.trim().length > 0) {
+      parts.push(`三网延迟：${item.cnLatencySummary.trim()}`);
+    }
+    const explanation = item.explanationText?.trim() ?? '';
+    if (explanation.length > 0) {
+      parts.push(explanation);
+    }
+    const hint = maskRemediationHintForStatus(item.status, item.remediationHint) ?? '';
+    if (hint.length > 0 && !explanation.includes(hint)) {
+      parts.push(`建议：${hint}`);
     }
     return parts.join(' | ');
   });
 
   const content = lines.join('\n');
   const severity: NotificationSeverity = items.some(
-    (i) =>
-      i.status === 'endpoint_unreachable' || i.status === 'suspected_cross_border_restricted',
+    (i) => i.status === 'endpoint_unreachable' || i.status === 'gfw_blocked',
   )
     ? 'critical'
     : items.some((i) => i.status === 'partial_degraded')

@@ -4,6 +4,14 @@ import type {
   CheckType,
   CostEstimateInput,
   CostEstimateOutput,
+  DashboardNodeLatencyItem,
+  DualStackPolicy,
+  GfwBlockScope,
+  IpProtocol,
+  IpProtocolSource,
+  IpVersionOverride,
+  IspCellState,
+  IspLatencyCell,
   NodeStatus,
   PollingConfig,
   ProbeCapability,
@@ -13,6 +21,8 @@ import type {
   Thresholds,
   TransportFamily,
 } from '@nodecheck/shared';
+
+export type { DashboardNodeLatencyItem, IspCellState, IspLatencyCell };
 
 export interface ApiEnvelopeSuccess<T> {
   ok: true;
@@ -170,6 +180,8 @@ export interface DashboardAbnormalNode {
   port: number;
   groupName: string | null;
   status: NodeStatus;
+  gfwBlockScope?: GfwBlockScope;
+  remediationHint?: string | null;
   explanationText: string | null;
   lastCheckedAt: number | null;
   lastStatusChangedAt: number | null;
@@ -199,6 +211,7 @@ export interface DashboardSummaryData {
     byStatus: Record<NodeStatus, number>;
   };
   abnormalNodes: DashboardAbnormalNode[];
+  nodeLatencyMatrix?: DashboardNodeLatencyItem[];
   providers: DashboardProviderItem[];
   latestBatches: DashboardBatchBrief[];
   dlqPendingCount: number;
@@ -210,9 +223,16 @@ export interface GroupEvidenceSummary {
   success: number;
   failed: number;
   successRatePct: number;
+  avgRttMs?: number | null;
+  minRttMs?: number | null;
+  maxRttMs?: number | null;
   state: 'group_ok' | 'group_failed';
   failedProviderAccountIds: string[];
   controlConfirmedHealthy: boolean | null;
+  byIpVersion?: {
+    v4?: { total: number; success: number; avgRttMs: number | null; state: 'group_ok' | 'group_failed' };
+    v6?: { total: number; success: number; avgRttMs: number | null; state: 'group_ok' | 'group_failed' };
+  };
 }
 
 export interface DiscardedControlGroupSummary {
@@ -273,6 +293,8 @@ export interface VerdictEvidenceSummaryData {
 
 export interface NodeCurrentStateData {
   status: NodeStatus;
+  gfwBlockScope?: GfwBlockScope;
+  remediationHint?: string | null;
   sourcePlanId: string | null;
   lastBatchId: string | null;
   lastCheckedAt: number | null;
@@ -300,6 +322,15 @@ export interface NodeListItem {
   sourceStatus: string;
   manualOverrides: string[];
   enabled: boolean;
+  ipVersionOverride?: IpVersionOverride;
+  detectedIpProtocol?: IpProtocol;
+  ipProtocolSource?: IpProtocolSource;
+  dnsResolvedIpv4?: string[];
+  dnsResolvedIpv6?: string[];
+  dnsCheckedAt?: number | null;
+  dnsTtlExpiresAt?: number | null;
+  dnsConflictWarning?: string | null;
+  auxDiagnosticPorts?: number[];
   createdAt: number;
   updatedAt: number;
   currentState: NodeCurrentStateData | null;
@@ -334,6 +365,8 @@ export interface NodeDetailData extends NodeListItem {
     planId: string;
     planName: string | null;
     status: NodeStatus;
+    gfwBlockScope?: GfwBlockScope;
+    remediationHint?: string | null;
     rawCandidateStatus: NodeStatus | null;
     consecutiveAbnormalRounds: number;
     consecutiveHealthyRounds: number;
@@ -353,6 +386,7 @@ export interface NodeDetailData extends NodeListItem {
     removedAt: number | null;
   }>;
   latestObservations: ProbeObservationItem[];
+  auxObservations?: ProbeObservationItem[];
 }
 
 export interface NodeHistoryData {
@@ -362,6 +396,8 @@ export interface NodeHistoryData {
     batchId: string;
     planId: string | null;
     status: NodeStatus;
+    gfwBlockScope?: GfwBlockScope;
+    remediationHint?: string | null;
     ruleVersion: string | null;
     cnTcpSuccessRate: number | null;
     overseasTcpSuccessRate: number | null;
@@ -378,6 +414,32 @@ export interface NodeHistoryData {
     indeterminateChecks: number;
     avgRttMs: number | null;
   }>;
+}
+
+export interface NodeDnsRefreshResponse {
+  node: NodeListItem;
+  dohOk: boolean;
+  dohEndpoint: string | null;
+  dohError: string | null;
+  subrequestsUsed: number;
+  detectedIpProtocol: IpProtocol;
+  ipProtocolSource: IpProtocolSource;
+  dnsResolvedIpv4: string[];
+  dnsResolvedIpv6: string[];
+  dnsCheckedAt: number | null;
+  dnsTtlExpiresAt: number | null;
+  dnsConflictWarning: string | null;
+}
+
+export interface NodeDnsRefreshBatchResponse {
+  refreshedCount: number;
+  failedCount?: number;
+  queuedCount: number;
+  totalTargets: number;
+  refreshedHostCount: number;
+  failedHostCount?: number;
+  queuedHostCount: number;
+  subrequestsUsed: number;
 }
 
 export interface AllowlistedEndpointPayload {
@@ -671,12 +733,19 @@ export interface RuntimeSettingsDoc {
   controlTargets: {
     domestic: Array<{ host: string; port: number }>;
     overseas: Array<{ host: string; port: number }>;
+    domesticV6?: Array<{ host: string; port: number }>;
+    overseasV6?: Array<{ host: string; port: number }>;
   };
   retentionDays: {
     observations: number;
     batches: number;
     daily: number;
   };
+  dohEndpoints?: string[];
+  dnsCacheDefaultTtlSec?: number;
+  defaultDualStackPolicy?: DualStackPolicy;
+  globalAuxDiagnosticPorts?: number[];
+  ipv6FallbackProviderIds?: string[];
 }
 
 export interface CostModelSettingsDoc {
@@ -759,6 +828,8 @@ export const api = {
       protocolHint?: string | null;
       groupName?: string | null;
       tags?: string[];
+      ipVersionOverride?: IpVersionOverride;
+      auxDiagnosticPorts?: number[];
       enabled?: boolean;
     }) => apiRequest<NodeListItem>('/api/v1/nodes', { method: 'POST', body }),
     importEndpoints: (body: {
@@ -780,6 +851,8 @@ export const api = {
         transportFamily: TransportFamily;
         tags: string[];
         groupName: string | null;
+        ipVersionOverride: IpVersionOverride;
+        auxDiagnosticPorts: number[];
         enabled: boolean;
         clearManualOverrides: boolean;
       }>,
@@ -787,6 +860,16 @@ export const api = {
     remove: (id: string) =>
       apiRequest<{ deleted: boolean; id: string }>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+      }),
+    refreshDns: (id: string) =>
+      apiRequest<NodeDnsRefreshResponse>(
+        `/api/v1/nodes/${encodeURIComponent(id)}/refresh-dns`,
+        { method: 'POST' },
+      ),
+    refreshDnsBatch: (body?: { nodeIds?: string[] }) =>
+      apiRequest<NodeDnsRefreshBatchResponse>('/api/v1/nodes/refresh-dns-batch', {
+        method: 'POST',
+        body: body ?? {},
       }),
     checkNow: (
       id: string,

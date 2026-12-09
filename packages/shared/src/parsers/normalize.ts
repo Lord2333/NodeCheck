@@ -1,4 +1,9 @@
-import type { ProbeCapability, TransportFamily } from '../types/domain';
+import type {
+  IpProtocol,
+  IpProtocolSource,
+  ProbeCapability,
+  TransportFamily,
+} from '../types/domain';
 
 export interface ParsedEndpoint {
   name: string;
@@ -10,8 +15,21 @@ export interface ParsedEndpoint {
   transportFamily: TransportFamily;
   protocolHint: string | null;
   probeCapability: ProbeCapability;
+  inferredIpProtocol: IpProtocol;
   tags?: string[];
   groupName?: string | null;
+}
+
+export interface IpProtocolHintInput {
+  host: string;
+  name?: string | null;
+  tags?: readonly string[];
+}
+
+export interface IpProtocolHintResult {
+  detectedIpProtocol: IpProtocol;
+  ipProtocolSource: IpProtocolSource;
+  heuristicHint: 'ipv4' | 'ipv6' | null;
 }
 
 export type ParseFormat =
@@ -282,6 +300,77 @@ export function sanitizeNodeName(raw: string | null | undefined, fallback: strin
   return cleaned.length > MAX_NAME_LENGTH ? cleaned.slice(0, MAX_NAME_LENGTH) : cleaned;
 }
 
+const NAME_OR_TAG_V6_RE = /(?:^|[\s\-_[\]()【】./|])(?:ip)?v6(?:$|[\s\-_[\]()【】./|])/i;
+const NAME_OR_TAG_V4_RE = /(?:^|[\s\-_[\]()【】./|])(?:ip)?v4(?:$|[\s\-_[\]()【】./|])/i;
+const DOMAIN_FIRST_LABEL_V6_RE = /^(?:ip)?v6(?:\d*$|[.\-_])/i;
+const DOMAIN_FIRST_LABEL_V4_RE = /^(?:ip)?v4(?:\d*$|[.\-_])/i;
+
+/**
+ * Layer 1 (literal IP) + Layer 3 (word-boundary name/tag/domain-prefix) IP protocol hint.
+ * Strictly avoids false positives on identifiers like `dev6`, `srv60`, `v6test`, `dev4`, `srv40`.
+ */
+export function inferIpProtocolHint(input: IpProtocolHintInput): IpProtocolHintResult {
+  const host = normalizeHost(input.host);
+  if (isValidIpv6(host)) {
+    return {
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'literal',
+      heuristicHint: null,
+    };
+  }
+  if (isValidIpv4(host)) {
+    return {
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'literal',
+      heuristicHint: null,
+    };
+  }
+
+  const firstLabel = host.split('.')[0] ?? '';
+  const texts: string[] = [];
+  if (typeof input.name === 'string' && input.name.trim().length > 0) {
+    texts.push(input.name);
+  }
+  if (input.tags) {
+    for (const tag of input.tags) {
+      if (tag.trim().length > 0) {
+        texts.push(tag);
+      }
+    }
+  }
+
+  const hasV6 =
+    (firstLabel.length > 0 &&
+      (DOMAIN_FIRST_LABEL_V6_RE.test(firstLabel) || NAME_OR_TAG_V6_RE.test(firstLabel))) ||
+    texts.some((t) => NAME_OR_TAG_V6_RE.test(t));
+
+  const hasV4 =
+    (firstLabel.length > 0 &&
+      (DOMAIN_FIRST_LABEL_V4_RE.test(firstLabel) || NAME_OR_TAG_V4_RE.test(firstLabel))) ||
+    texts.some((t) => NAME_OR_TAG_V4_RE.test(t));
+
+  if (hasV6 && !hasV4) {
+    return {
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'heuristic_v6',
+      heuristicHint: 'ipv6',
+    };
+  }
+  if (hasV4 && !hasV6) {
+    return {
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'heuristic_v4',
+      heuristicHint: 'ipv4',
+    };
+  }
+
+  return {
+    detectedIpProtocol: 'unknown',
+    ipProtocolSource: 'unknown',
+    heuristicHint: null,
+  };
+}
+
 export function createParsedEndpoint(input: BuildEndpointInput): ParsedEndpoint | null {
   const host = normalizeHost(input.host);
   if (!isValidHost(host)) {
@@ -307,6 +396,15 @@ export function createParsedEndpoint(input: BuildEndpointInput): ParsedEndpoint 
   const endpointKey = `${host}:${port}`;
   const identityKey = `${endpointKey}|${sni ?? ''}|${transportFamily}`;
   const name = sanitizeNodeName(input.name, endpointKey);
+  const cleanTags =
+    input.tags && input.tags.length > 0
+      ? [...new Set(input.tags.map((t) => t.trim()).filter((t) => t.length > 0))]
+      : [];
+  const { detectedIpProtocol: inferredIpProtocol } = inferIpProtocolHint({
+    host,
+    name,
+    tags: cleanTags,
+  });
 
   const endpoint: ParsedEndpoint = {
     name,
@@ -318,13 +416,11 @@ export function createParsedEndpoint(input: BuildEndpointInput): ParsedEndpoint 
     transportFamily,
     protocolHint,
     probeCapability,
+    inferredIpProtocol,
   };
 
-  if (input.tags && input.tags.length > 0) {
-    const cleanTags = [...new Set(input.tags.map((t) => t.trim()).filter((t) => t.length > 0))];
-    if (cleanTags.length > 0) {
-      endpoint.tags = cleanTags;
-    }
+  if (cleanTags.length > 0) {
+    endpoint.tags = cleanTags;
   }
 
   if (input.groupName !== undefined) {

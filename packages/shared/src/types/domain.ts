@@ -3,14 +3,78 @@ import { z } from 'zod';
 export const NodeStatusValues = [
   'healthy',
   'partial_degraded',
-  'suspected_cross_border_restricted',
+  'gfw_blocked',
   'endpoint_unreachable',
   'check_error_indeterminate',
   'unsupported_protocol',
 ] as const;
 
-export const NodeStatusSchema = z.enum(NodeStatusValues);
-export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+export type NodeStatus = (typeof NodeStatusValues)[number];
+
+export const LEGACY_NODE_STATUS_MAP: Readonly<Record<string, NodeStatus>> = {
+  suspected_cross_border_restricted: 'gfw_blocked',
+};
+
+export function normalizeNodeStatus(raw: string): NodeStatus {
+  const mapped = LEGACY_NODE_STATUS_MAP[raw] ?? raw;
+  if ((NodeStatusValues as readonly string[]).includes(mapped)) {
+    return mapped as NodeStatus;
+  }
+  return 'check_error_indeterminate';
+}
+
+export const NodeStatusSchema = z
+  .enum([...NodeStatusValues, 'suspected_cross_border_restricted'] as const)
+  .transform((value): NodeStatus =>
+    value === 'suspected_cross_border_restricted' ? 'gfw_blocked' : value,
+  );
+
+export const GfwBlockScopeValues = [
+  'none',
+  'port_blocked',
+  'ip_blocked',
+  'indeterminate_icmp_disabled',
+] as const;
+export const GfwBlockScopeSchema = z.enum(GfwBlockScopeValues);
+export type GfwBlockScope = z.infer<typeof GfwBlockScopeSchema>;
+
+export const IpProtocolValues = ['ipv4', 'ipv6', 'dual_stack', 'unknown'] as const;
+export const IpProtocolSchema = z.enum(IpProtocolValues);
+export type IpProtocol = z.infer<typeof IpProtocolSchema>;
+
+export const IpProtocolSourceValues = [
+  'literal',
+  'dns_a_only',
+  'dns_aaaa_only',
+  'dns_dual_stack',
+  'heuristic_v6',
+  'heuristic_v4',
+  'manual_override',
+  'unknown',
+] as const;
+export const IpProtocolSourceSchema = z.enum(IpProtocolSourceValues);
+export type IpProtocolSource = z.infer<typeof IpProtocolSourceSchema>;
+
+export const IpVersionOverrideValues = ['auto', 'ipv4', 'ipv6', 'dual'] as const;
+export const IpVersionOverrideSchema = z.enum(IpVersionOverrideValues);
+export type IpVersionOverride = z.infer<typeof IpVersionOverrideSchema>;
+
+export const DualStackPolicyValues = ['dual_both', 'prefer_ipv4', 'prefer_ipv6'] as const;
+export const DualStackPolicySchema = z.enum(DualStackPolicyValues);
+export type DualStackPolicy = z.infer<typeof DualStackPolicySchema>;
+
+export const PlanDualStackPolicyValues = [
+  'inherit',
+  'dual_both',
+  'prefer_ipv4',
+  'prefer_ipv6',
+] as const;
+export const PlanDualStackPolicySchema = z.enum(PlanDualStackPolicyValues);
+export type PlanDualStackPolicy = z.infer<typeof PlanDualStackPolicySchema>;
+
+export const Ipv6ModeValues = ['disabled', 'literal_pass_through', 'native_param'] as const;
+export const Ipv6ModeSchema = z.enum(Ipv6ModeValues);
+export type Ipv6Mode = z.infer<typeof Ipv6ModeSchema>;
 
 export const CheckTypeValues = ['tcping', 'icmp_ping', 'dns', 'tls_sni'] as const;
 export const CheckTypeSchema = z.enum(CheckTypeValues);
@@ -118,6 +182,11 @@ export const ThresholdsSchema = z.object({
   tcpUnreachableMaxSuccessRatePct: z.number().min(0).max(100).default(20),
   groupMinSuccessRatePct: z.number().min(0).max(100).default(50),
   crossBorderMinFailedCnIsps: z.number().int().min(1).max(3).default(2),
+  mainlandFirstAvailability: z.boolean().default(true),
+  cnBlockedMaxSuccessRatePct: z.number().min(0).max(100).default(20),
+  enableGfwBlockScopeDiagnosis: z.boolean().default(true),
+  dualStackPolicy: PlanDualStackPolicySchema.default('inherit'),
+  requireControlForGfwBlocked: z.boolean().default(true),
 });
 export type Thresholds = z.infer<typeof ThresholdsSchema>;
 
@@ -151,3 +220,37 @@ export const StagesConfigSchema = z.object({
   enableControlCheckOnFailure: z.boolean().default(true),
 });
 export type StagesConfig = z.infer<typeof StagesConfigSchema>;
+
+export type IspCellState = 'ok' | 'degraded' | 'fail' | 'untested' | 'probe_error';
+
+export interface IspLatencyCell {
+  state: IspCellState;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  successRatePct: number | null;
+  sampleCount: number;
+  byIpVersion?: {
+    v4?: { state: 'ok' | 'fail'; avgRttMs: number | null };
+    v6?: { state: 'ok' | 'fail'; avgRttMs: number | null };
+  };
+}
+
+export interface DashboardNodeLatencyItem {
+  nodeId: string;
+  name: string;
+  host: string;
+  port: number;
+  groupName: string | null;
+  tags: string[];
+  ipProtocol: IpProtocol;
+  status: NodeStatus | 'unchecked';
+  gfwBlockScope: GfwBlockScope;
+  remediationHint: string | null;
+  explanationText: string | null;
+  cnCt: IspLatencyCell;
+  cnCu: IspLatencyCell;
+  cnCm: IspLatencyCell;
+  overseas: IspLatencyCell;
+  lastCheckedAt: number | null;
+}
+

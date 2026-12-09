@@ -142,6 +142,7 @@ async function rollupYesterdayDailyStats(
           CASE
             WHEN status IN (
               'endpoint_unreachable',
+              'gfw_blocked',
               'suspected_cross_border_restricted',
               'partial_degraded'
             ) THEN 1

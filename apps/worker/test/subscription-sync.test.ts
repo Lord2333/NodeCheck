@@ -1,9 +1,12 @@
 import { env } from 'cloudflare:workers';
 import { and, eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { createApiApp } from '../src/api/app';
 import { createDb } from '../src/db/client';
-import { nodes, subscriptionNodes, subscriptions } from '../src/db/schema';
-import { encryptSecret } from '../src/security/crypto';
+import { adminSessions, nodes, subscriptionNodes, subscriptions } from '../src/db/schema';
+import type { QueuePayload } from '../src/queue/consumer';
+import { runDueSubscriptionAutoSync } from '../src/scheduler/cron-workflows';
+import { encryptSecret, sha256Hex } from '../src/security/crypto';
 import { syncSubscription } from '../src/subscriptions/sync';
 import { applyInitialMigration } from './helpers/migrate';
 
@@ -706,6 +709,188 @@ describe('subscription sync (D1 + SSRF + 512KB cap + multi-sub ownership)', () =
       .get();
     expect(renamedNode?.name).toBe('New-Name');
     expect(renamedNode?.updatedAt).toBe(t2);
+  });
+
+  it('Final Fix Wave (#2): emits addedDomainTargets & enqueues queue_dns_refresh (cron + API), initializes literal IPv4/IPv6 without DoH enqueue, and preserves ipVersionOverride & auxDiagnosticPorts across sync', async () => {
+    const db = createDb(env.DB);
+    const t1 = 1766100000000;
+    const t2 = t1 + 60_000;
+
+    // 1. Direct syncSubscription: mixed literal IPv4, literal IPv6, and domain nodes
+    await insertSubscription(db, 'sub_dns_direct', 'DNS Direct Sub', 'https://dns-direct.example.com/sub', t1);
+    const body1 = [
+      'trojan://pw1@1.1.1.1:443?sni=cf.example.com#Literal-V4',
+      'vless://u2@[2606:4700::1]:443?sni=cf6.example.com#Literal-V6',
+      'trojan://pw3@dom-alpha.example.com:443?sni=dom-alpha.example.com#Domain-Alpha',
+      'trojan://pw4@dom-beta.example.com:8443?sni=dom-beta.example.com#Domain-Beta',
+    ].join('\n');
+
+    const directRes = await syncSubscription(db, env, 'sub_dns_direct', {
+      fetchImpl: async () => new Response(body1, { status: 200 }),
+      nowMs: t1,
+    });
+    expect(directRes.status).toBe('ok');
+    expect(directRes.addedCount).toBe(4);
+    // Only the 2 domain nodes should be emitted in addedDomainTargets (literal IPv4/IPv6 excluded)
+    expect(directRes.addedDomainTargets).toHaveLength(2);
+    expect(directRes.addedDomainTargets.map((t) => t.host).sort()).toEqual([
+      'dom-alpha.example.com',
+      'dom-beta.example.com',
+    ]);
+
+    // Literal IPv4/IPv6 initialized immediately without DoH
+    const litV4 = await db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.host, '1.1.1.1'))
+      .get();
+    expect(litV4?.detectedIpProtocol).toBe('ipv4');
+    expect(litV4?.ipProtocolSource).toBe('literal');
+    expect(JSON.parse(litV4?.dnsResolvedIpv4Json ?? '[]')).toEqual(['1.1.1.1']);
+
+    const litV6 = await db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.host, '2606:4700::1'))
+      .get();
+    expect(litV6?.detectedIpProtocol).toBe('ipv6');
+    expect(litV6?.ipProtocolSource).toBe('literal');
+    expect(JSON.parse(litV6?.dnsResolvedIpv6Json ?? '[]')).toEqual(['2606:4700::1']);
+
+    // Domain nodes remain unknown until DoH queue runs
+    const domAlpha = await db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.host, 'dom-alpha.example.com'))
+      .get();
+    expect(domAlpha?.detectedIpProtocol).toBe('unknown');
+    expect(domAlpha?.ipProtocolSource).toBe('unknown');
+
+    // Protect ipVersionOverride & auxDiagnosticPorts via manual_override_json and re-sync with renamed node
+    await db
+      .update(nodes)
+      .set({
+        ipVersionOverride: 'ipv6',
+        detectedIpProtocol: 'ipv6',
+        ipProtocolSource: 'manual_override',
+        auxDiagnosticPortsJson: JSON.stringify([80, 22]),
+        manualOverrideJson: JSON.stringify({
+          ipVersionOverride: true,
+          auxDiagnosticPorts: true,
+        }),
+      })
+      .where(eq(nodes.id, domAlpha!.id));
+
+    const body2 = [
+      'trojan://pw1@1.1.1.1:443?sni=cf.example.com#Literal-V4',
+      'vless://u2@[2606:4700::1]:443?sni=cf6.example.com#Literal-V6',
+      'trojan://pw3@dom-alpha.example.com:443?sni=dom-alpha.example.com#Domain-Alpha-Renamed',
+      'trojan://pw4@dom-beta.example.com:8443?sni=dom-beta.example.com#Domain-Beta',
+    ].join('\n');
+
+    const resAfterOverride = await syncSubscription(db, env, 'sub_dns_direct', {
+      fetchImpl: async () => new Response(body2, { status: 200 }),
+      nowMs: t2,
+    });
+    expect(resAfterOverride.status).toBe('ok');
+    expect(resAfterOverride.addedDomainTargets).toEqual([]);
+
+    const domAlphaAfter = await db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.id, domAlpha!.id))
+      .get();
+    expect(domAlphaAfter?.name).toBe('Domain-Alpha-Renamed');
+    expect(domAlphaAfter?.ipVersionOverride).toBe('ipv6');
+    expect(domAlphaAfter?.detectedIpProtocol).toBe('ipv6');
+    expect(domAlphaAfter?.ipProtocolSource).toBe('manual_override');
+    expect(JSON.parse(domAlphaAfter?.auxDiagnosticPortsJson ?? '[]')).toEqual([80, 22]);
+
+    // 2. Cron runDueSubscriptionAutoSync enqueues queue_dns_refresh for newly added domain nodes only
+    await insertSubscription(db, 'sub_dns_cron', 'DNS Cron Sub', 'https://dns-cron.example.com/sub', t1);
+    const cronSent: QueuePayload[] = [];
+    const spyQueue = {
+      async send(body: unknown) {
+        cronSent.push(body as QueuePayload);
+      },
+      async sendBatch(messages: Iterable<MessageSendRequest<unknown>>) {
+        for (const m of messages) {
+          cronSent.push(m.body as QueuePayload);
+        }
+      },
+    } as unknown as Queue;
+    const testEnv: Cloudflare.Env = { ...env, CHECK_QUEUE: spyQueue };
+
+    const cronBody = [
+      'trojan://pw@8.8.8.8:443?sni=dns.google#Cron-Lit-V4',
+      'trojan://pw@cron-new-dom.example.com:443?sni=cron-new-dom.example.com#Cron-Domain',
+    ].join('\n');
+    const cronRes = await runDueSubscriptionAutoSync(db, testEnv, t2 + 1000, {
+      fetchImpl: async () => new Response(cronBody, { status: 200 }),
+    });
+    expect(cronRes.synced).toBe(1);
+    expect(cronRes.errors).toEqual([]);
+    const cronDnsMsgs = cronSent.filter((m) => m.type === 'queue_dns_refresh');
+    expect(cronDnsMsgs).toHaveLength(1);
+    expect(cronDnsMsgs[0]?.hosts).toEqual(['cron-new-dom.example.com']);
+
+    // 3. API POST /api/v1/subscriptions/:id/sync enqueues queue_dns_refresh for newly added domain nodes only
+    await insertSubscription(db, 'sub_dns_api', 'DNS API Sub', 'https://dns-api.example.com/sub', t1);
+    const apiSent: QueuePayload[] = [];
+    const apiSpyQueue = {
+      async send(body: unknown) {
+        apiSent.push(body as QueuePayload);
+      },
+      async sendBatch(messages: Iterable<MessageSendRequest<unknown>>) {
+        for (const m of messages) {
+          apiSent.push(m.body as QueuePayload);
+        }
+      },
+    } as unknown as Queue;
+    const apiEnv: Cloudflare.Env = { ...env, CHECK_QUEUE: apiSpyQueue };
+
+    const rawToken = 'tok_sub_dns_sync_f2';
+    const tokenHash = await sha256Hex(rawToken);
+    const sessNow = Date.now();
+    await db.insert(adminSessions).values({
+      id: 'sess_sub_dns_f2',
+      tokenHash,
+      createdAt: sessNow,
+      lastSeenAt: sessNow,
+      expiresAt: sessNow + 3_600_000,
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        [
+          'vless://u@[2606:4700:4700::1111]:443?sni=cf6.example.com#API-Lit-V6',
+          'trojan://pw@api-new-dom.example.com:443?sni=api-new-dom.example.com#API-Domain',
+        ].join('\n'),
+        { status: 200 },
+      )) as typeof fetch;
+
+    try {
+      const app = createApiApp();
+      const res = await app.fetch(
+        new Request('https://app.example/api/v1/subscriptions/sub_dns_api/sync', {
+          method: 'POST',
+          headers: {
+            Cookie: `nc_session=${rawToken}`,
+            Origin: 'https://app.example',
+            'X-NC-CSRF': '1',
+          },
+        }),
+        apiEnv,
+      );
+      expect(res.status).toBe(200);
+      const apiDnsMsgs = apiSent.filter((m) => m.type === 'queue_dns_refresh');
+      expect(apiDnsMsgs).toHaveLength(1);
+      expect(apiDnsMsgs[0]?.hosts).toEqual(['api-new-dom.example.com']);
+    } finally {
+      globalThis.fetch = origFetch;
+      await env.DB.prepare('DELETE FROM admin_sessions WHERE id = ?').bind('sess_sub_dns_f2').run();
+    }
   });
 });
 

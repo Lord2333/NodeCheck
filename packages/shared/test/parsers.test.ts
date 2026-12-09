@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   buildEndpointKey,
   buildIdentityKey,
+  inferIpProtocolHint,
   normalizeHost,
   parseNodeInputBrowser,
   parseSubscriptionWorker,
   type ParsedEndpoint,
-} from '../src/parsers';
+} from '../src/index';
 
 const ALLOWED_ENDPOINT_KEYS = new Set([
   'name',
@@ -18,6 +19,7 @@ const ALLOWED_ENDPOINT_KEYS = new Set([
   'transportFamily',
   'protocolHint',
   'probeCapability',
+  'inferredIpProtocol',
   'tags',
   'groupName',
 ]);
@@ -867,6 +869,105 @@ describe('credential-free node parsers', () => {
     expect(JSON.stringify(res)).not.toContain('secret-hk-password');
     expect(JSON.stringify(res)).not.toContain('evil-alias.example.com');
     expect(JSON.stringify(res)).not.toContain('evil-anchor.example.com');
+  });
+
+  it('detects literal IPv6 and word-boundary v6 hints without false positives on dev6/srv60', () => {
+    expect(inferIpProtocolHint({ host: '2001:db8::1', name: 'HK' })).toMatchObject({
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'literal',
+      heuristicHint: null,
+    });
+    expect(inferIpProtocolHint({ host: '[2001:DB8::1]', name: 'HK' })).toMatchObject({
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'literal',
+      heuristicHint: null,
+    });
+    expect(inferIpProtocolHint({ host: '1.2.3.4', name: 'US' })).toMatchObject({
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'literal',
+      heuristicHint: null,
+    });
+
+    expect(inferIpProtocolHint({ host: 'v6.example.com', name: 'JP' })).toMatchObject({
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'heuristic_v6',
+      heuristicHint: 'ipv6',
+    });
+    expect(inferIpProtocolHint({ host: 'ipv6-hk.example.com', name: 'HK' }).heuristicHint).toBe(
+      'ipv6',
+    );
+    expect(inferIpProtocolHint({ host: 'v601.example.com', name: 'SG' }).heuristicHint).toBe(
+      'ipv6',
+    );
+    expect(inferIpProtocolHint({ host: 'node1.example.com', name: '香港-v6' })).toMatchObject({
+      detectedIpProtocol: 'ipv6',
+      ipProtocolSource: 'heuristic_v6',
+      heuristicHint: 'ipv6',
+    });
+    expect(
+      inferIpProtocolHint({ host: 'node1.example.com', name: '【IPv6】新加坡' }).heuristicHint,
+    ).toBe('ipv6');
+    expect(
+      inferIpProtocolHint({ host: 'node1.example.com', name: 'HK', tags: ['relay', 'ipv6'] })
+        .heuristicHint,
+    ).toBe('ipv6');
+
+    expect(inferIpProtocolHint({ host: 'v4.example.com', name: 'JP' })).toMatchObject({
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'heuristic_v4',
+      heuristicHint: 'ipv4',
+    });
+    expect(inferIpProtocolHint({ host: 'node1.example.com', name: '美国_ipv4' })).toMatchObject({
+      detectedIpProtocol: 'ipv4',
+      ipProtocolSource: 'heuristic_v4',
+      heuristicHint: 'ipv4',
+    });
+
+    // Review Focus #4 false-positive protection
+    expect(inferIpProtocolHint({ host: 'dev6.example.com', name: 'srv60' })).toMatchObject({
+      detectedIpProtocol: 'unknown',
+      ipProtocolSource: 'unknown',
+      heuristicHint: null,
+    });
+    expect(
+      inferIpProtocolHint({ host: 'v6test.example.com', name: 'node60', tags: ['rev6'] }),
+    ).toMatchObject({
+      detectedIpProtocol: 'unknown',
+      ipProtocolSource: 'unknown',
+      heuristicHint: null,
+    });
+    expect(inferIpProtocolHint({ host: 'dev4.example.com', name: 'srv40' })).toMatchObject({
+      detectedIpProtocol: 'unknown',
+      ipProtocolSource: 'unknown',
+      heuristicHint: null,
+    });
+    // Conflicting v4 + v6 hints remain unknown until DoH resolves
+    expect(inferIpProtocolHint({ host: 'dual.example.com', name: 'HK v4 v6' })).toMatchObject({
+      detectedIpProtocol: 'unknown',
+      ipProtocolSource: 'unknown',
+      heuristicHint: null,
+    });
+  });
+
+  it('populates inferredIpProtocol on ParsedEndpoint across parsers', () => {
+    const input = [
+      'trojan://pw1@[2001:db8::1]:443#HK-Literal-V6',
+      'trojan://pw2@1.2.3.4:443#US-Literal-V4',
+      'trojan://pw3@v6.example.com:443#JP-Domain-V6',
+      'trojan://pw4@node1.example.com:443#香港-v6',
+      'trojan://pw5@dev6.example.com:443#srv60',
+    ].join('\n');
+
+    const res = parseNodeInputBrowser(input);
+    expect(res.nodes).toHaveLength(5);
+    assertOnlyAllowedKeys(res.nodes);
+    expect(res.nodes.map((n) => n.inferredIpProtocol)).toEqual([
+      'ipv6',
+      'ipv4',
+      'ipv6',
+      'ipv6',
+      'unknown',
+    ]);
   });
 });
 

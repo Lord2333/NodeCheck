@@ -331,6 +331,10 @@ async function seedNode(
     probeCapability?: 'tcp_supported' | 'udp_unsupported';
     groupName?: string | null;
     tags?: string[];
+    detectedIpProtocol?: 'ipv4' | 'ipv6' | 'dual_stack' | 'unknown';
+    ipProtocolSource?: string;
+    dnsResolvedIpv4Json?: string;
+    dnsResolvedIpv6Json?: string;
   } = {},
 ): Promise<void> {
   const db = createDb(env.DB);
@@ -353,6 +357,12 @@ async function seedNode(
     groupName: opts.groupName ?? null,
     sourceType: 'manual',
     sourceStatus: 'active',
+    detectedIpProtocol: opts.detectedIpProtocol ?? 'ipv4',
+    ipProtocolSource: opts.ipProtocolSource ?? 'dns_a_only',
+    dnsResolvedIpv4Json: opts.dnsResolvedIpv4Json ?? '[]',
+    dnsResolvedIpv6Json: opts.dnsResolvedIpv6Json ?? '[]',
+    dnsCheckedAt: Date.parse('2030-01-01T00:00:00Z'),
+    dnsTtlExpiresAt: Date.parse('2035-01-01T00:00:00Z'),
     enabled: 1,
     createdAt: now,
     updatedAt: now,
@@ -1207,7 +1217,7 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       expect(summaries).toHaveLength(2);
       expect(summaries.find((s) => s.nodeId === 'node_ok')?.status).toBe('healthy');
       expect(summaries.find((s) => s.nodeId === 'node_blocked')?.status).toBe(
-        'suspected_cross_border_restricted',
+        'gfw_blocked',
       );
 
       const blockedPlanState = await db
@@ -1215,14 +1225,14 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         .from(nodePlanStates)
         .where(eq(nodePlanStates.nodeId, 'node_blocked'))
         .get();
-      expect(blockedPlanState?.status).toBe('suspected_cross_border_restricted');
+      expect(blockedPlanState?.status).toBe('gfw_blocked');
 
       const blockedCurrent = await db
         .select()
         .from(nodeCurrentStates)
         .where(eq(nodeCurrentStates.nodeId, 'node_blocked'))
         .get();
-      expect(blockedCurrent?.status).toBe('suspected_cross_border_restricted');
+      expect(blockedCurrent?.status).toBe('gfw_blocked');
       expect(blockedCurrent?.sourcePlanId).toBe('plan_qs');
 
       // Verify notificationDeliverer was invoked once
@@ -2270,7 +2280,11 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
 
       await seedProvider('prov_bt', 'bt_probe');
       await seedProvider('prov_gp', 'globalping');
-      await seedNode('n_spec63', 'spec63.example.com', 443, { sni: 'spec63.example.com' });
+      await seedNode('n_spec63', 'spec63.example.com', 443, {
+        sni: 'spec63.example.com',
+        detectedIpProtocol: 'dual_stack',
+        ipProtocolSource: 'dns_dual_stack',
+      });
 
       // Canonical Spec Section 6.3 config in 'full' mode + extra disabled checkTypes + IPv4/IPv6 entries
       await db.insert(checkPlans).values({
@@ -2385,13 +2399,13 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         expect(mb.messages[0]?.acked).toBe(true);
       }
 
-      // With cn_ct + cn_cu + cn_cm preserved in full mode, suspected_cross_border_restricted IS reachable!
+      // With cn_ct + cn_cu + cn_cm preserved in full mode, gfw_blocked IS reachable!
       const summary = await db
         .select()
         .from(nodeBatchSummaries)
         .where(eq(nodeBatchSummaries.nodeId, 'n_spec63'))
         .get();
-      expect(summary?.status).toBe('suspected_cross_border_restricted');
+      expect(summary?.status).toBe('gfw_blocked');
 
       // Part B: multi-entry review fan-out in quota_saver merges distinct probeSelections and filters enabledCheckTypes
       await db.insert(checkBatches).values({
@@ -4748,12 +4762,12 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       ]);
 
       expect(r1.dispatched + r2.dispatched).toBe(1);
-      expect(sent.filter((m) => m.body.batchId === 'b_i6_race')).toHaveLength(1);
+      expect(sent.filter((m) => 'batchId' in m.body && m.body.batchId === 'b_i6_race')).toHaveLength(1);
 
       // Step 3 of runMinuteTick must recover the stale (>60s) 'dispatching' outbox row
       const tickSummary = await runMinuteTick(testEnv, t0, { skipMaintenance: true });
       expect(tickSummary.outboxDispatched).toBe(1);
-      expect(sent.filter((m) => m.body.batchId === 'b_i6_stale')).toHaveLength(1);
+      expect(sent.filter((m) => 'batchId' in m.body && m.body.batchId === 'b_i6_stale')).toHaveLength(1);
 
       const staleAfter = await db
         .select()
@@ -5380,5 +5394,1895 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       expect(controlSubs.map((s) => s.probeCodes?.[0]).sort()).toEqual(['10', '11', '12']);
     });
   });
+
+  describe('11. Task 5: Two-stage GFW block_diagnose (ICMP -> aux), hysteresis gating, DLQ recovery & manual_node first-state lighting', () => {
+    it('fans out distinct block_diagnose_icmp and block_diagnose_aux stages with unique outbox dedup keys, pins same overseas resolved IP, caps CN <= 2 & overseas = 1, and persists port_blocked', async () => {
+      const db = createDb(env.DB);
+      const { testEnv, sent } = createSpyEnv();
+      const t0 = Date.UTC(2026, 11, 9, 10, 0, 0);
+
+      // Seed bt_probe (6 selectedNodeIds across 3 CN ISPs) and globalping (overseas)
+      await seedProvider('prov_bt_diag', 'bt_probe', {
+        configJson: JSON.stringify({ selectedNodeIds: ['10', '11', '12', '67', '68', '69'] }),
+      });
+      await seedProvider('prov_gp_diag', 'globalping');
+
+      await db.insert(probeCatalogCache).values([
+        { id: 'pc_d10', providerAccountId: 'prov_bt_diag', probeCode: '10', displayName: '山西 电信', probeGroup: 'cn_ct', online: 1, syncedAt: t0 },
+        { id: 'pc_d11', providerAccountId: 'prov_bt_diag', probeCode: '11', displayName: '山西 移动', probeGroup: 'cn_cm', online: 1, syncedAt: t0 },
+        { id: 'pc_d12', providerAccountId: 'prov_bt_diag', probeCode: '12', displayName: '山西 联通', probeGroup: 'cn_cu', online: 1, syncedAt: t0 },
+        { id: 'pc_d67', providerAccountId: 'prov_bt_diag', probeCode: '67', displayName: '四川 电信', probeGroup: 'cn_ct', online: 1, syncedAt: t0 },
+        { id: 'pc_d68', providerAccountId: 'prov_bt_diag', probeCode: '68', displayName: '四川 移动', probeGroup: 'cn_cm', online: 1, syncedAt: t0 },
+        { id: 'pc_d69', providerAccountId: 'prov_bt_diag', probeCode: '69', displayName: '四川 联通', probeGroup: 'cn_cu', online: 1, syncedAt: t0 },
+      ]);
+
+      // Seed node with DoH IP (198.51.100.9) AND auxDiagnosticPorts = [443, 22] (443 matches node.port -> must filter out!)
+      await seedNode('n_gfw_aux', 'gfw-aux.example.com', 443);
+      await db
+        .update(nodes)
+        .set({
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'dns_a_only',
+          dnsResolvedIpv4Json: JSON.stringify(['198.51.100.9']),
+          dnsCheckedAt: t0,
+          dnsTtlExpiresAt: t0 + 3_600_000,
+          auxDiagnosticPortsJson: JSON.stringify([443, 22]),
+        })
+        .where(eq(nodes.id, 'n_gfw_aux'));
+
+      await db.insert(checkPlans).values({
+        id: 'plan_gfw_aux',
+        name: 'GFW Two-Stage Plan',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_gfw_aux'] }),
+        cronExpr: '*/5 * * * *',
+        timezone: 'UTC',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_diag',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_diag',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: true,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(
+          ThresholdsSchema.parse({
+            failConfirmRounds: 2,
+            minValidProbes: 2,
+            crossBorderMinFailedCnIsps: 2,
+            enableGfwBlockScopeDiagnosis: true,
+          }),
+        ),
+        nextRunAtUtc: t0,
+        createdAt: t0 - 10_000,
+        updatedAt: t0 - 10_000,
+      });
+
+      // Seed Round 1 observing state (prevAbnormalRounds = 1) so this run is Round 2 (will confirm gfw_blocked!)
+      await db.insert(nodePlanStates).values({
+        nodeId: 'n_gfw_aux',
+        planId: 'plan_gfw_aux',
+        status: 'healthy',
+        rawCandidateStatus: 'gfw_blocked',
+        consecutiveAbnormalRounds: 1,
+        consecutiveHealthyRounds: 0,
+        gfwBlockScope: 'none',
+        remediationHint: null,
+        lastCheckedAt: t0 - 300_000,
+      });
+
+      const submittedReqs: Array<{ providerId: string; req: SubmitCheckRequest }> = [];
+      const adapterFactory = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'globalping' | 'bt_probe',
+        getCapabilities: () =>
+          account.providerType === 'globalping' ? DEFAULT_GP_CAPS : DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req: SubmitCheckRequest) => {
+          submittedReqs.push({ providerId: account.id, req });
+          const groups = req.probeSelection.groups ?? ['other'];
+
+          // Domestic control target 223.5.5.5:443 -> healthy
+          if (req.targetHost === '223.5.5.5') {
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g) => ({
+                probeCode: req.probeSelection.probeCodes?.[0] ?? 'ctrl',
+                probeGroup: g,
+                ipVersion: 4,
+                success: true,
+                rttAvgMs: 12,
+                errorClass: 'none',
+              })),
+            };
+          }
+
+          // Step A ICMP: both CN and overseas ICMP fail (server disables ping!)
+          if (req.checkType === 'icmp_ping') {
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g, idx) => ({
+                probeCode: req.probeSelection.probeCodes?.[idx] ?? `${account.id}-${g}-icmp`,
+                probeGroup: g,
+                ipVersion: 4,
+                resolvedIp: req.targetHost,
+                success: false,
+                errorClass: 'target_unreachable',
+              })),
+            };
+          }
+
+          // Step B aux port 22 TCPing: CN succeeds -> proves port_blocked!
+          if (req.targetPort === 22) {
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g, idx) => ({
+                probeCode: req.probeSelection.probeCodes?.[idx] ?? `${account.id}-${g}-aux`,
+                probeGroup: g,
+                ipVersion: 4,
+                resolvedIp: req.targetHost,
+                success: true,
+                rttAvgMs: g === 'overseas' ? 14 : 45,
+                errorClass: 'none',
+              })),
+            };
+          }
+
+          // Primary TCPing on port 443: overseas succeeds with resolvedIp 203.0.113.55; CN all fail
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => {
+              const isOverseas = g === 'overseas';
+              return {
+                probeCode: `${account.id}-${g}-1`,
+                probeGroup: g,
+                ipVersion: 4,
+                resolvedIp: isOverseas ? '203.0.113.55' : '198.51.100.9',
+                success: isOverseas,
+                rttAvgMs: isOverseas ? 18 : null,
+                errorClass: isOverseas ? 'none' : 'target_unreachable',
+              };
+            }),
+          };
+        },
+      });
+
+      const tick = await runMinuteTick(testEnv, t0, {
+        skipMaintenance: true,
+        adapterFactory,
+      });
+      expect(tick.batchesCreated).toBe(1);
+
+      const batchRow = (await db.select().from(checkBatches).all())[0]!;
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 20) {
+        guard++;
+        const nextMsg = sent.shift()!.body;
+        const mb = makeMessageBatch([nextMsg]);
+        await handleCheckQueueBatch(mb.batch, testEnv, {
+          adapterFactory,
+          nowMs: t0,
+        });
+        expect(mb.messages[0]?.acked).toBe(true);
+      }
+
+      const doneBatch = await db
+        .select()
+        .from(checkBatches)
+        .where(eq(checkBatches.id, batchRow.id))
+        .get();
+      expect(doneBatch?.status).toBe('completed');
+      expect(doneBatch?.currentStage).toBe('done');
+
+      // 1) Distinct outbox dedup keys (Review Focus #3: no collision between Step A & Step B!)
+      const outboxKeys = (await db.select().from(outboxEvents).all()).map((e) => e.dedupKey);
+      expect(outboxKeys).toContain(`submit:${batchRow.id}:block_diagnose_icmp:0`);
+      expect(outboxKeys).toContain(`finalize:${batchRow.id}:block_diagnose_icmp`);
+      expect(outboxKeys).toContain(`submit:${batchRow.id}:block_diagnose_aux:0`);
+      expect(outboxKeys).toContain(`finalize:${batchRow.id}:block_diagnose_aux`);
+
+      // 2) Verify Step A (block_diagnose_icmp) tasks: pinned to overseas resolvedIp 203.0.113.55, credit capped!
+      const icmpTasks = await db
+        .select()
+        .from(checkTasks)
+        .where(and(eq(checkTasks.batchId, batchRow.id), eq(checkTasks.phase, 'block_diagnose_icmp')))
+        .all();
+      expect(icmpTasks.length).toBeGreaterThanOrEqual(2);
+      expect(icmpTasks.every((t) => t.checkType === 'icmp_ping')).toBe(true);
+      expect(icmpTasks.every((t) => t.targetKey === 'gfw-aux.example.com')).toBe(true);
+      expect(icmpTasks.every((t) => t.targetHost === '203.0.113.55')).toBe(true);
+      expect(icmpTasks.every((t) => t.resolvedTargetIp === '203.0.113.55')).toBe(true);
+
+      const cnIcmpTask = icmpTasks.find((t) => t.providerAccountId === 'prov_bt_diag');
+      const osIcmpTask = icmpTasks.find((t) => t.providerAccountId === 'prov_gp_diag');
+      expect(cnIcmpTask).toBeDefined();
+      expect(osIcmpTask).toBeDefined();
+      const cnIcmpSel = JSON.parse(cnIcmpTask!.probeSelectionJson) as {
+        probeCodes?: string[];
+        groups?: string[];
+      };
+      expect(cnIcmpSel.probeCodes).toBeDefined();
+      expect(cnIcmpSel.probeCodes!.length).toBeGreaterThanOrEqual(1);
+      expect(cnIcmpSel.probeCodes!.length).toBeLessThanOrEqual(2);
+      const osIcmpSel = JSON.parse(osIcmpTask!.probeSelectionJson) as {
+        groups?: string[];
+        limitPerGroup?: number;
+      };
+      expect(osIcmpSel.groups).toEqual(['overseas']);
+      expect(osIcmpSel.limitPerGroup).toBe(1);
+
+      // 3) Verify Step B (block_diagnose_aux) tasks: port 22 only (node port 443 filtered), aux: targetKey, pinned IP, credit capped!
+      const auxTasks = await db
+        .select()
+        .from(checkTasks)
+        .where(and(eq(checkTasks.batchId, batchRow.id), eq(checkTasks.phase, 'block_diagnose_aux')))
+        .all();
+      expect(auxTasks.length).toBeGreaterThanOrEqual(2);
+      expect(auxTasks.every((t) => t.checkType === 'tcping')).toBe(true);
+      expect(auxTasks.every((t) => t.targetPort === 22)).toBe(true);
+      expect(auxTasks.every((t) => t.targetKey === 'aux:gfw-aux.example.com:443|p:22|v4')).toBe(true);
+      expect(auxTasks.every((t) => t.targetHost === '203.0.113.55')).toBe(true);
+      expect(auxTasks.every((t) => t.resolvedTargetIp === '203.0.113.55')).toBe(true);
+
+      const cnAuxTask = auxTasks.find((t) => t.providerAccountId === 'prov_bt_diag');
+      expect(cnAuxTask).toBeDefined();
+      const cnAuxSel = JSON.parse(cnAuxTask!.probeSelectionJson) as { probeCodes?: string[] };
+      expect(cnAuxSel.probeCodes!.length).toBeGreaterThanOrEqual(1);
+      expect(cnAuxSel.probeCodes!.length).toBeLessThanOrEqual(2);
+
+      // 4) Verify final gfw_block_scope === 'port_blocked' persisted across summaries, plan_states, current_states
+      const summary = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, batchRow.id))
+        .get();
+      expect(summary?.status).toBe('gfw_blocked');
+      expect(summary?.gfwBlockScope).toBe('port_blocked');
+      expect(summary?.remediationHint).toContain('端口');
+
+      const planState = await db
+        .select()
+        .from(nodePlanStates)
+        .where(eq(nodePlanStates.nodeId, 'n_gfw_aux'))
+        .get();
+      expect(planState?.status).toBe('gfw_blocked');
+      expect(planState?.gfwBlockScope).toBe('port_blocked');
+      expect(planState?.remediationHint).toContain('端口');
+
+      const curState = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_gfw_aux'))
+        .get();
+      expect(curState?.status).toBe('gfw_blocked');
+      expect(curState?.gfwBlockScope).toBe('port_blocked');
+      expect(curState?.remediationHint).toContain('端口');
+    });
+
+    it('gates block_diagnose_icmp on hysteresis: Round 1 (failConfirmRounds=2, prevAbnormalRounds=0) emits ZERO ICMP tasks and keeps node_plan_states.gfw_block_scope=none', async () => {
+      const db = createDb(env.DB);
+      const { testEnv, sent } = createSpyEnv();
+      const t0 = Date.UTC(2026, 11, 9, 10, 30, 0);
+
+      await seedProvider('prov_bt_r1', 'bt_probe');
+      await seedProvider('prov_gp_r1', 'globalping');
+      await seedNode('n_gfw_r1', 'gfw-r1.example.com', 443);
+
+      await db.insert(checkPlans).values({
+        id: 'plan_gfw_r1',
+        name: 'Round 1 Hysteresis Plan',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_gfw_r1'] }),
+        cronExpr: '*/5 * * * *',
+        timezone: 'UTC',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_r1',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_r1',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: true,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(
+          ThresholdsSchema.parse({
+            failConfirmRounds: 2,
+            minValidProbes: 2,
+            crossBorderMinFailedCnIsps: 2,
+            enableGfwBlockScopeDiagnosis: true,
+          }),
+        ),
+        nextRunAtUtc: t0,
+        createdAt: t0 - 10_000,
+        updatedAt: t0 - 10_000,
+      });
+
+      const adapterFactory = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'globalping' | 'bt_probe',
+        getCapabilities: () =>
+          account.providerType === 'globalping' ? DEFAULT_GP_CAPS : DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req: SubmitCheckRequest) => {
+          const groups = req.probeSelection.groups ?? ['other'];
+          if (req.targetHost === '223.5.5.5') {
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g) => ({
+                probeCode: `ctrl-${g}`,
+                probeGroup: g,
+                ipVersion: 4,
+                success: true,
+                rttAvgMs: 10,
+                errorClass: 'none',
+              })),
+            };
+          }
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => ({
+              probeCode: `${account.id}-${g}`,
+              probeGroup: g,
+              ipVersion: 4,
+              success: g === 'overseas',
+              rttAvgMs: g === 'overseas' ? 20 : null,
+              errorClass: g === 'overseas' ? 'none' : 'target_unreachable',
+            })),
+          };
+        },
+      });
+
+      const tick = await runMinuteTick(testEnv, t0, { skipMaintenance: true, adapterFactory });
+      expect(tick.batchesCreated).toBe(1);
+      const batchRow = (await db.select().from(checkBatches).all())[0]!;
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory, nowMs: t0 });
+      }
+
+      // ZERO block_diagnose_icmp or block_diagnose_aux tasks emitted on Round 1 observing!
+      const diagTasks = (
+        await db.select().from(checkTasks).where(eq(checkTasks.batchId, batchRow.id)).all()
+      ).filter((t) => t.phase === 'block_diagnose_icmp' || t.phase === 'block_diagnose_aux');
+      expect(diagTasks).toHaveLength(0);
+
+      const planState = await db
+        .select()
+        .from(nodePlanStates)
+        .where(eq(nodePlanStates.nodeId, 'n_gfw_r1'))
+        .get();
+      expect(planState?.status).toBe('healthy');
+      expect(planState?.rawCandidateStatus).toBe('gfw_blocked');
+      expect(planState?.consecutiveAbnormalRounds).toBe(1);
+      expect(planState?.gfwBlockScope).toBe('none');
+      expect(planState?.remediationHint).toBeNull();
+    });
+
+    it('replayDlqMessage unlocks finalizing -> block_diagnose_aux so replaying queue_finalize_batch finalizes directly without re-triggering control or block_diagnose_*', async () => {
+      const db = createDb(env.DB);
+      const { testEnv, sent } = createSpyEnv();
+      const t0 = Date.UTC(2026, 11, 9, 11, 0, 0);
+
+      await seedProvider('prov_bt_dlq', 'bt_probe');
+      await seedProvider('prov_gp_dlq', 'globalping');
+      await seedNode('n_dlq_fin', 'dlq-fin.example.com', 443);
+
+      await db.insert(checkBatches).values({
+        id: 'b_dlq_stuck_fin',
+        planId: null,
+        triggerType: 'manual_node',
+        mutateHysteresis: 0,
+        sendNotifications: 0,
+        scheduledForUtc: t0,
+        status: 'running',
+        currentStage: 'finalizing',
+        ruleVersion: 'v2.0',
+        snapshotJson: JSON.stringify({
+          planName: null,
+          checkStrategy: 'full',
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_dlq',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_dlq',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: true,
+          }),
+          pollingConfig: PollingConfigSchema.parse({}),
+          thresholds: ThresholdsSchema.parse({
+            failConfirmRounds: 1,
+            minValidProbes: 2,
+            crossBorderMinFailedCnIsps: 2,
+            enableGfwBlockScopeDiagnosis: true,
+          }),
+          notificationPolicyId: null,
+          controlTargets: {
+            domestic: [{ host: '223.5.5.5', port: 443 }],
+            overseas: [{ host: '1.1.1.1', port: 443 }],
+            domesticV6: [{ host: '2400:3200::1', port: 443 }],
+            overseasV6: [{ host: '2606:4700:4700::1111', port: 443 }],
+          },
+          nodes: [
+            {
+              id: 'n_dlq_fin',
+              name: 'DLQ Node',
+              host: 'dlq-fin.example.com',
+              port: 443,
+              sni: null,
+              endpointKey: 'dlq-fin.example.com:443',
+              probeCapability: 'tcp_supported',
+              detectedIpProtocol: 'ipv4',
+              ipProtocolSource: 'dns_a_only',
+              auxDiagnosticPorts: [22],
+            },
+          ],
+        }),
+        totalTasks: 2,
+        completedTasks: 2,
+        failedTasks: 0,
+        deadlineAt: t0 + 300_000,
+        startedAt: t0,
+      });
+
+      await db.insert(checkTasks).values([
+        {
+          id: 't_dlq_cn',
+          batchId: 'b_dlq_stuck_fin',
+          providerAccountId: 'prov_bt_dlq',
+          targetKey: 'dlq-fin.example.com:443',
+          checkType: 'tcping',
+          phase: 'primary',
+          targetHost: 'dlq-fin.example.com',
+          targetPort: 443,
+          targetIpVersion: 4,
+          probeSelectionJson: JSON.stringify({ groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 }),
+          idempotencyKey: 'idem_dlq_cn',
+          stage: 'completed',
+          deadlineAt: t0 + 300_000,
+          updatedAt: t0,
+        },
+        {
+          id: 't_dlq_os',
+          batchId: 'b_dlq_stuck_fin',
+          providerAccountId: 'prov_gp_dlq',
+          targetKey: 'dlq-fin.example.com:443',
+          checkType: 'tcping',
+          phase: 'primary',
+          targetHost: 'dlq-fin.example.com',
+          targetPort: 443,
+          targetIpVersion: 4,
+          probeSelectionJson: JSON.stringify({ groups: ['overseas'], limitPerGroup: 1 }),
+          idempotencyKey: 'idem_dlq_os',
+          stage: 'completed',
+          deadlineAt: t0 + 300_000,
+          updatedAt: t0,
+        },
+      ]);
+
+      await db.insert(probeObservations).values([
+        {
+          id: 'obs_dlq_ct',
+          batchId: 'b_dlq_stuck_fin',
+          taskId: 't_dlq_cn',
+          targetKey: 'dlq-fin.example.com:443',
+          providerAccountId: 'prov_bt_dlq',
+          providerType: 'bt_probe',
+          checkType: 'tcping',
+          probeCode: '10',
+          probeGroup: 'cn_ct',
+          ipVersion: 4,
+          success: 0,
+          errorClass: 'target_unreachable',
+          observedAt: t0,
+        },
+        {
+          id: 'obs_dlq_cu',
+          batchId: 'b_dlq_stuck_fin',
+          taskId: 't_dlq_cn',
+          targetKey: 'dlq-fin.example.com:443',
+          providerAccountId: 'prov_bt_dlq',
+          providerType: 'bt_probe',
+          checkType: 'tcping',
+          probeCode: '12',
+          probeGroup: 'cn_cu',
+          ipVersion: 4,
+          success: 0,
+          errorClass: 'target_unreachable',
+          observedAt: t0,
+        },
+        {
+          id: 'obs_dlq_os',
+          batchId: 'b_dlq_stuck_fin',
+          taskId: 't_dlq_os',
+          targetKey: 'dlq-fin.example.com:443',
+          providerAccountId: 'prov_gp_dlq',
+          providerType: 'globalping',
+          checkType: 'tcping',
+          probeCode: 'gp-us',
+          probeGroup: 'overseas',
+          ipVersion: 4,
+          success: 1,
+          rttAvgMs: 15,
+          errorClass: 'none',
+          observedAt: t0,
+        },
+      ]);
+
+      await db.insert(dlqMessages).values({
+        id: 'dlq_fin_stuck',
+        messageType: 'queue_finalize_batch',
+        batchId: 'b_dlq_stuck_fin',
+        payloadJson: JSON.stringify({ type: 'queue_finalize_batch', batchId: 'b_dlq_stuck_fin' }),
+        status: 'pending',
+        receivedAt: t0,
+      });
+
+      const replayRes = await replayDlqMessage(testEnv, 'dlq_fin_stuck', { nowMs: t0 + 1000 });
+      expect(replayRes).toEqual({ action: 'replayed' });
+
+      // MUST unlock finalizing -> 'block_diagnose_aux' (NOT 'control'!)
+      const unlockedBatch = await db
+        .select()
+        .from(checkBatches)
+        .where(eq(checkBatches.id, 'b_dlq_stuck_fin'))
+        .get();
+      expect(unlockedBatch?.currentStage).toBe('block_diagnose_aux');
+
+      // Replaying the finalize message MUST finalize straight to 'done' without spawning control or block_diagnose_* tasks!
+      expect(sent).toHaveLength(1);
+      const mb = makeMessageBatch([sent.shift()!.body]);
+      await handleCheckQueueBatch(mb.batch, testEnv, { nowMs: t0 + 2000 });
+      expect(mb.messages[0]?.acked).toBe(true);
+
+      const finalBatch = await db
+        .select()
+        .from(checkBatches)
+        .where(eq(checkBatches.id, 'b_dlq_stuck_fin'))
+        .get();
+      expect(finalBatch?.status).toBe('completed');
+      expect(finalBatch?.currentStage).toBe('done');
+
+      const tasksAfterReplay = await db
+        .select()
+        .from(checkTasks)
+        .where(eq(checkTasks.batchId, 'b_dlq_stuck_fin'))
+        .all();
+      expect(tasksAfterReplay).toHaveLength(2); // Zero control / block_diagnose_* tasks spawned!
+      expect(sent).toHaveLength(0);
+    });
+
+    it('manual_node lights up node_current_states (sourcePlanId=null) for unchecked & unplanned nodes without touching node_plan_states or overwriting plan-owned node_current_states', async () => {
+      const db = createDb(env.DB);
+      const { testEnv, sent } = createSpyEnv();
+      const t0 = Date.UTC(2026, 11, 9, 11, 30, 0);
+
+      await seedProvider('prov_gp_lit', 'globalping');
+      await seedNode('n_unchecked', 'unchecked.example.com', 443);
+      await seedNode('n_unplanned', 'unplanned.example.com', 443);
+      await seedNode('n_planned', 'planned.example.com', 443);
+
+      await db.insert(checkPlans).values({
+        id: 'plan_owner',
+        name: 'Owner Plan',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_planned'] }),
+        cronExpr: '0 * * * *',
+        timezone: 'UTC',
+        checkStrategy: 'full',
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_gp_lit',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(ThresholdsSchema.parse({ failConfirmRounds: 2, minValidProbes: 1 })),
+        createdAt: t0 - 60_000,
+        updatedAt: t0 - 60_000,
+      });
+
+      // n_unplanned has an existing sourcePlanId=null current state (should be refreshed)
+      await db.insert(nodeCurrentStates).values({
+        nodeId: 'n_unplanned',
+        status: 'endpoint_unreachable',
+        sourcePlanId: null,
+        lastCheckedAt: t0 - 120_000,
+      });
+
+      // n_planned has plan-owned node_plan_states & node_current_states (MUST NOT be touched!)
+      await db.insert(nodePlanStates).values({
+        nodeId: 'n_planned',
+        planId: 'plan_owner',
+        status: 'healthy',
+        rawCandidateStatus: 'healthy',
+        consecutiveAbnormalRounds: 0,
+        consecutiveHealthyRounds: 2,
+        lastCheckedAt: t0 - 60_000,
+      });
+      await db.insert(nodeCurrentStates).values({
+        nodeId: 'n_planned',
+        status: 'healthy',
+        sourcePlanId: 'plan_owner',
+        lastCheckedAt: t0 - 60_000,
+      });
+
+      const mockAdapter: Partial<ProbeProviderAdapter> = {
+        submitCheck: async (_ctx, req) => {
+          if (req.targetHost === 'planned.example.com') {
+            return {
+              mode: 'sync',
+              immediateObservations: [
+                { probeCode: 'gp-ct', probeGroup: 'cn_ct', ipVersion: 4, success: false, errorClass: 'target_unreachable' },
+                { probeCode: 'gp-os', probeGroup: 'overseas', ipVersion: 4, success: false, errorClass: 'target_unreachable' },
+              ],
+            };
+          }
+          return {
+            mode: 'sync',
+            immediateObservations: [
+              { probeCode: 'gp-ct', probeGroup: 'cn_ct', ipVersion: 4, success: true, rttAvgMs: 36, errorClass: 'none' },
+              { probeCode: 'gp-cu', probeGroup: 'cn_cu', ipVersion: 4, success: true, rttAvgMs: 42, errorClass: 'none' },
+              { probeCode: 'gp-cm', probeGroup: 'cn_cm', ipVersion: 4, success: true, rttAvgMs: 51, errorClass: 'none' },
+              { probeCode: 'gp-os', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 11, errorClass: 'none' },
+            ],
+          };
+        },
+      };
+
+      const runRes = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_unchecked', 'n_unplanned', 'n_planned'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_gp_lit',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, {
+          adapterOverride: mockAdapter,
+          nowMs: t0,
+        });
+      }
+
+      // 1) n_unchecked lit up with sourcePlanId = null and 3-ISP latencies!
+      const uncheckedCur = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_unchecked'))
+        .get();
+      expect(uncheckedCur).toBeDefined();
+      expect(uncheckedCur?.sourcePlanId).toBeNull();
+      expect(uncheckedCur?.status).toBe('healthy');
+      expect(uncheckedCur?.lastBatchId).toBe(runRes.batchId);
+      expect(uncheckedCur?.lastCheckedAt).toBe(t0);
+      expect(uncheckedCur?.evidenceSummaryJson).toContain('"cn_ct"');
+      expect(uncheckedCur?.evidenceSummaryJson).toContain('"avgRttMs":36');
+
+      // 2) n_unplanned updated (still sourcePlanId = null) from endpoint_unreachable -> healthy!
+      const unplannedCur = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_unplanned'))
+        .get();
+      expect(unplannedCur?.sourcePlanId).toBeNull();
+      expect(unplannedCur?.status).toBe('healthy');
+      expect(unplannedCur?.lastBatchId).toBe(runRes.batchId);
+
+      // 3) n_planned's plan-owned current state & plan state MUST remain completely untouched!
+      const plannedCur = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_planned'))
+        .get();
+      expect(plannedCur?.sourcePlanId).toBe('plan_owner');
+      expect(plannedCur?.status).toBe('healthy');
+      expect(plannedCur?.lastCheckedAt).toBe(t0 - 60_000);
+
+      const plannedPlanState = await db
+        .select()
+        .from(nodePlanStates)
+        .where(eq(nodePlanStates.nodeId, 'n_planned'))
+        .get();
+      expect(plannedPlanState?.status).toBe('healthy');
+      expect(plannedPlanState?.consecutiveAbnormalRounds).toBe(0);
+    });
+
+    it('reuses existing same-batch valid icmp_ping observations without duplicate billing and skips self_hosted agents with supportsIcmp=0', async () => {
+      const db = createDb(env.DB);
+      const { testEnv, sent } = createSpyEnv();
+      const t0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+
+      await seedProvider('prov_sh_noicmp', 'self_hosted');
+      await seedProvider('prov_bt_icmp_ok', 'bt_probe');
+      await seedProvider('prov_gp_icmp_os', 'globalping');
+
+      // Self-hosted CN agent has supportsIcmp = 0 -> MUST NOT be selected for block_diagnose_icmp!
+      await db.insert(selfHostedAgents).values({
+        id: 'ag_cn_noicmp',
+        providerAccountId: 'prov_sh_noicmp',
+        name: 'CN No ICMP',
+        baseUrl: 'https://sh-noicmp.example.com',
+        secretEncrypted: 'enc',
+        probeGroup: 'cn_ct',
+        supportsIpv6: 0,
+        supportsIcmp: 0,
+        supportsCustomSniTls: 1,
+        enabled: 1,
+        online: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      });
+
+      await seedNode('n_reuse_icmp', 'reuse-icmp.example.com', 443);
+      await seedNode('n_sh_skip', 'sh-skip.example.com', 443);
+
+      // Part A: Batch where same-batch CN + overseas icmp_ping already succeeded in primary -> 0 block_diagnose_icmp tasks!
+      const reuseRes = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_reuse_icmp'],
+          enabledCheckTypes: ['tcping', 'icmp_ping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_icmp_ok',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_icmp_os',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      const reuseAdapter = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'globalping' | 'bt_probe' | 'self_hosted',
+        getCapabilities: () =>
+          account.providerType === 'globalping'
+            ? DEFAULT_GP_CAPS
+            : account.providerType === 'self_hosted'
+              ? DEFAULT_SH_CAPS
+              : DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req) => {
+          const groups = req.probeSelection.groups ?? ['other'];
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => ({
+              probeCode: `${account.id}-${g}`,
+              probeGroup: g,
+              ipVersion: 4,
+              // TCP fails in CN, succeeds overseas; ICMP succeeds in both CN and overseas -> port_blocked!
+              success: req.checkType === 'icmp_ping' || g === 'overseas',
+              rttAvgMs: req.checkType === 'icmp_ping' || g === 'overseas' ? 22 : null,
+              errorClass: req.checkType === 'icmp_ping' || g === 'overseas' ? 'none' : 'target_unreachable',
+            })),
+          };
+        },
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: reuseAdapter, nowMs: t0 });
+      }
+
+      const reuseDiagTasks = (
+        await db.select().from(checkTasks).where(eq(checkTasks.batchId, reuseRes.batchId)).all()
+      ).filter((t) => t.phase === 'block_diagnose_icmp');
+      expect(reuseDiagTasks).toHaveLength(0);
+      const reuseSummary = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, reuseRes.batchId))
+        .get();
+      expect(reuseSummary?.status).toBe('gfw_blocked');
+      expect(reuseSummary?.gfwBlockScope).toBe('port_blocked');
+
+      // Part B: self_hosted CN agent with supportsIcmp=0 MUST be skipped in favor of prov_bt_icmp_ok
+      const skipRes = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_sh_skip'],
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_sh_noicmp',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_bt_icmp_ok',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_icmp_os',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 + 1000 },
+      );
+
+      guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: reuseAdapter, nowMs: t0 + 1000 });
+      }
+
+      const skipIcmpTasks = (
+        await db
+          .select()
+          .from(checkTasks)
+          .where(and(eq(checkTasks.batchId, skipRes.batchId), eq(checkTasks.phase, 'block_diagnose_icmp')))
+          .all()
+      );
+      expect(skipIcmpTasks.length).toBeGreaterThanOrEqual(2);
+      expect(skipIcmpTasks.some((t) => t.providerAccountId === 'prov_sh_noicmp')).toBe(false);
+      expect(skipIcmpTasks.some((t) => t.providerAccountId === 'prov_bt_icmp_ok')).toBe(true);
+    });
+
+    it('Fix Round 1 (Important #1): pins <= 2 CN probeCodes and rejects overseas on bt_probe with selectedNodeIds when probe_catalog_cache is empty', async () => {
+      const t0 = Date.UTC(2026, 11, 20, 12, 0, 0);
+      const { testEnv, sent } = createSpyEnv();
+      const db = createDb(testEnv.DB);
+
+      await seedProvider('prov_bt_sel_only', 'bt_probe', {
+        configJson: JSON.stringify({ selectedNodeIds: ['10', '11', '12', '67', '68', '69'] }),
+      });
+      await seedProvider('prov_bt_sel_mixed', 'bt_probe', {
+        configJson: JSON.stringify({ selectedNodeIds: ['10', '11', '12', '-100', '-101'] }),
+      });
+      await seedProvider('prov_gp_pause_os', 'globalping');
+
+      await seedNode('n_bt_sel_cn_only', 'bt-sel.example.com', 443, {
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.77']),
+      });
+      await seedNode('n_bt_sel_mixed', 'bt-mix.example.com', 443, {
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.88']),
+      });
+
+      // Case A: bt_probe has 6 positive CN selectedNodeIds and ZERO probe_catalog_cache rows;
+      // globalping runs primary overseas TCPing then pauses before block_diagnose_icmp.
+      // 1) CN ICMP task MUST explicitly pin probeCodes with length <= 2 (never empty -> 6 default IDs)
+      // 2) CN-only bt_probe MUST NOT be selected as an overseas ICMP fallback!
+      const resA = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_bt_sel_cn_only'],
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_sel_only',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_pause_os',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      let pausedGp = false;
+      const adapterA = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'globalping' | 'bt_probe',
+        getCapabilities: () =>
+          account.providerType === 'globalping' ? DEFAULT_GP_CAPS : DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req) => {
+          if (req.checkType === 'tcping') {
+            if (account.id === 'prov_gp_pause_os') {
+              return {
+                mode: 'sync',
+                immediateObservations: [
+                  {
+                    probeCode: 'gp-os-1',
+                    probeGroup: 'overseas',
+                    ipVersion: 4,
+                    resolvedIp: '203.0.113.77',
+                    success: true,
+                    rttAvgMs: 14,
+                    errorClass: 'none',
+                  },
+                ],
+              };
+            }
+            return {
+              mode: 'sync',
+              immediateObservations: [
+                { probeCode: 'bt:10', probeGroup: 'cn_ct', ipVersion: 4, success: false, errorClass: 'timeout' },
+                { probeCode: 'bt:67', probeGroup: 'cn_cu', ipVersion: 4, success: false, errorClass: 'timeout' },
+                { probeCode: 'bt:69', probeGroup: 'cn_cm', ipVersion: 4, success: false, errorClass: 'timeout' },
+              ],
+            };
+          }
+          return {
+            mode: 'sync',
+            immediateObservations: (req.probeSelection.probeCodes ?? ['bt:10']).map((code) => ({
+              probeCode: code,
+              probeGroup: code.startsWith('-') ? 'overseas' : 'cn_ct',
+              ipVersion: 4,
+              success: true,
+              rttAvgMs: 30,
+              errorClass: 'none',
+            })),
+          };
+        },
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const nextMsg = sent.shift()!.body;
+        if (nextMsg.type === 'queue_finalize_batch' && !pausedGp) {
+          pausedGp = true;
+          await db
+            .update(providerAccounts)
+            .set({ pauseReason: 'daily_budget', pausedUntil: t0 + 3_600_000 })
+            .where(eq(providerAccounts.id, 'prov_gp_pause_os'));
+        }
+        const mb = makeMessageBatch([nextMsg]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterA, nowMs: t0 });
+      }
+
+      const icmpTasksA = await db
+        .select()
+        .from(checkTasks)
+        .where(and(eq(checkTasks.batchId, resA.batchId), eq(checkTasks.phase, 'block_diagnose_icmp')))
+        .all();
+
+      expect(icmpTasksA).toHaveLength(1);
+      const cnOnlySel = JSON.parse(icmpTasksA[0]!.probeSelectionJson) as {
+        groups?: string[];
+        probeCodes?: string[];
+      };
+      expect(cnOnlySel.groups).not.toContain('overseas');
+      expect(cnOnlySel.probeCodes).toBeDefined();
+      expect(cnOnlySel.probeCodes!.length).toBeGreaterThanOrEqual(1);
+      expect(cnOnlySel.probeCodes!.length).toBeLessThanOrEqual(2);
+      expect(cnOnlySel.probeCodes!.every((c) => /^[1-9]\d*$/.test(c))).toBe(true);
+
+      // Case B: bt_probe has mixed selectedNodeIds ['10','11','12','-100','-101'] and ZERO catalog rows.
+      // Without observed probeCodes matching numeric IDs, CN pins <= 2 positive IDs and overseas pins 1 negative ID!
+      const resB = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_bt_sel_mixed'],
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_sel_mixed',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 + 2000 },
+      );
+
+      const adapterB = (): ProbeProviderAdapter => ({
+        type: 'bt_probe',
+        getCapabilities: () => DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req) => {
+          if (req.checkType === 'tcping') {
+            return {
+              mode: 'sync',
+              immediateObservations: [
+                { probeCode: 'unmapped-ct', probeGroup: 'cn_ct', ipVersion: 4, success: false, errorClass: 'timeout' },
+                { probeCode: 'unmapped-cu', probeGroup: 'cn_cu', ipVersion: 4, success: false, errorClass: 'timeout' },
+                { probeCode: 'unmapped-cm', probeGroup: 'cn_cm', ipVersion: 4, success: false, errorClass: 'timeout' },
+                {
+                  probeCode: 'unmapped-os',
+                  probeGroup: 'overseas',
+                  ipVersion: 4,
+                  resolvedIp: '203.0.113.88',
+                  success: true,
+                  rttAvgMs: 12,
+                  errorClass: 'none',
+                },
+              ],
+            };
+          }
+          return {
+            mode: 'sync',
+            immediateObservations: (req.probeSelection.probeCodes ?? []).map((code) => ({
+              probeCode: code,
+              probeGroup: code.startsWith('-') ? 'overseas' : 'cn_ct',
+              ipVersion: 4,
+              success: code.startsWith('-'),
+              rttAvgMs: code.startsWith('-') ? 15 : null,
+              errorClass: code.startsWith('-') ? 'none' : 'timeout',
+            })),
+          };
+        },
+      });
+
+      guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterB, nowMs: t0 + 2000 });
+      }
+
+      const icmpTasksB = await db
+        .select()
+        .from(checkTasks)
+        .where(and(eq(checkTasks.batchId, resB.batchId), eq(checkTasks.phase, 'block_diagnose_icmp')))
+        .all();
+
+      const cnTaskB = icmpTasksB.find((t) => {
+        const s = JSON.parse(t.probeSelectionJson) as { groups?: string[] };
+        return s.groups?.some((g) => g.startsWith('cn_'));
+      });
+      const osTaskB = icmpTasksB.find((t) => {
+        const s = JSON.parse(t.probeSelectionJson) as { groups?: string[] };
+        return s.groups?.includes('overseas');
+      });
+      expect(cnTaskB).toBeDefined();
+      expect(osTaskB).toBeDefined();
+
+      const cnSelB = JSON.parse(cnTaskB!.probeSelectionJson) as { probeCodes?: string[] };
+      const osSelB = JSON.parse(osTaskB!.probeSelectionJson) as { probeCodes?: string[] };
+      expect(cnSelB.probeCodes).toEqual(['10', '11']);
+      expect(osSelB.probeCodes).toEqual(['-100']);
+    });
+
+    it('Fix Round 1 (Important #2): marks node check_error_indeterminate (not healthy) when probeCodes-based CN task fails with 0 obs or primary CN provider is paused_budget while overseas passes', async () => {
+      const t0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+      const { testEnv, sent } = createSpyEnv();
+      const db = createDb(testEnv.DB);
+
+      await seedProvider('prov_gp_i2', 'globalping');
+      await seedProvider('prov_bt_codes_i2', 'bt_probe', {
+        configJson: JSON.stringify({ selectedNodeIds: ['10', '67'] }),
+      });
+      await seedProvider('prov_bt_paused_i2', 'bt_probe', {
+        pauseReason: 'daily_budget',
+        pausedUntil: t0 + 3_600_000,
+      });
+
+      await seedNode('n_i2_codes_fail', 'i2-codes.example.com', 443, {
+        dnsResolvedIpv4Json: JSON.stringify(['198.51.100.21']),
+      });
+      await seedNode('n_i2_cn_paused', 'i2-paused.example.com', 443, {
+        dnsResolvedIpv4Json: JSON.stringify(['198.51.100.22']),
+      });
+
+      // Sub-case A: primary has probeCodes-only CN task (groups stripped by mergeAndFilterStageEntries, empty catalog)
+      // that fails with 0 observations while overseas succeeds with 3 probes (>= minValidProbes).
+      const resA = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_i2_codes_fail'],
+          checkStrategy: 'full',
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_codes_i2',
+                checkTypes: ['tcping'],
+                probeSelection: { probeCodes: ['10', '67'] },
+              },
+              {
+                providerAccountId: 'prov_gp_i2',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 3 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      const adapterI2 = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'globalping' | 'bt_probe',
+        getCapabilities: () =>
+          account.providerType === 'globalping' ? DEFAULT_GP_CAPS : DEFAULT_BT_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async () => {
+          if (account.id === 'prov_bt_codes_i2') {
+            throw new ProviderError('PROVIDER_OUTAGE', 'Baota upstream timeout', {
+              providerType: 'bt_probe',
+            });
+          }
+          return {
+            mode: 'sync',
+            immediateObservations: [
+              { probeCode: 'gp-os-1', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 12, errorClass: 'none' },
+              { probeCode: 'gp-os-2', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 16, errorClass: 'none' },
+              { probeCode: 'gp-os-3', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 20, errorClass: 'none' },
+            ],
+          };
+        },
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterI2, nowMs: t0 });
+      }
+
+      const sumA = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, resA.batchId))
+        .get();
+      expect(sumA?.status).toBe('check_error_indeterminate');
+      expect(sumA?.explanationText).toContain('计划已配置大陆探针，但未获取到有效大陆运营商观测');
+
+      // Sub-case B: primary CN provider is paused_budget (0 CN check_tasks created), while overseas runs and passes.
+      const resB = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_i2_cn_paused'],
+          checkStrategy: 'full',
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_bt_paused_i2',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_i2',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 3 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 + 1000 },
+      );
+
+      // Verify 0 CN check_tasks were created (paused_budget)
+      const tasksB = await db
+        .select()
+        .from(checkTasks)
+        .where(eq(checkTasks.batchId, resB.batchId))
+        .all();
+      expect(tasksB.some((t) => t.providerAccountId === 'prov_bt_paused_i2')).toBe(false);
+
+      guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterI2, nowMs: t0 + 1000 });
+      }
+
+      const sumB = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, resB.batchId))
+        .get();
+      expect(sumB?.status).toBe('check_error_indeterminate');
+      expect(sumB?.explanationText).toContain('计划已配置大陆探针，但未获取到有效大陆运营商观测');
+    });
+
+    it('Final Fix Wave (#1): manual_node with mutateHysteresis=1 and planId=null lights up node_current_states (sourcePlanId=null) without touching node_plan_states or plan-owned rows', async () => {
+      const t0 = Date.UTC(2026, 11, 21, 9, 0, 0);
+      const { testEnv, sent } = createSpyEnv();
+      const db = createDb(testEnv.DB);
+
+      await seedProvider('prov_gp_f1', 'globalping');
+      await seedNode('n_f1_unplanned', 'unplanned-f1.example.com', 443, {
+        detectedIpProtocol: 'ipv4',
+        ipProtocolSource: 'dns_a_only',
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.11']),
+      });
+      await seedNode('n_f1_plan_owned', 'plan-owned-f1.example.com', 443, {
+        detectedIpProtocol: 'ipv4',
+        ipProtocolSource: 'dns_a_only',
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.12']),
+      });
+
+      // Plan only targets n_f1_plan_owned, NOT n_f1_unplanned
+      await db.insert(checkPlans).values({
+        id: 'plan_f1_other',
+        name: 'Plan F1 Other',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_f1_plan_owned'] }),
+        cronExpr: '*/30 * * * *',
+        timezone: 'Asia/Shanghai',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_gp_f1',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(ThresholdsSchema.parse({})),
+        createdAt: t0 - 60_000,
+        updatedAt: t0 - 60_000,
+      });
+
+      // Seed plan-owned current state on n_f1_plan_owned
+      await db.insert(nodeCurrentStates).values({
+        nodeId: 'n_f1_plan_owned',
+        status: 'gfw_blocked',
+        gfwBlockScope: 'port_blocked',
+        remediationHint: '端口被墙',
+        sourcePlanId: 'plan_f1_other',
+        lastBatchId: 'b_prev_plan_f1',
+        lastCheckedAt: t0 - 30_000,
+        lastValidCheckAt: t0 - 30_000,
+        lastStatusChangedAt: t0 - 30_000,
+        ruleVersion: 'v2.0',
+        explanationText: '既有计划状态',
+      });
+
+      // Trigger manual_node batch with mutateHysteresis=true; primaryNode=n_f1_unplanned belongs to no plan -> planId=null!
+      const triggered = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_f1_unplanned', 'n_f1_plan_owned'],
+          mutateHysteresis: true,
+          sendNotifications: false,
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_gp_f1',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 2 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      const batchRow = await db
+        .select()
+        .from(checkBatches)
+        .where(eq(checkBatches.id, triggered.batchId))
+        .get();
+      expect(batchRow?.planId).toBeNull();
+      expect(batchRow?.mutateHysteresis).toBe(1);
+
+      const adapterF1 = (): ProbeProviderAdapter => ({
+        type: 'globalping',
+        getCapabilities: () => DEFAULT_GP_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async () => ({
+          mode: 'sync',
+          immediateObservations: [
+            { probeCode: 'gp-1', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 18, errorClass: 'none' },
+            { probeCode: 'gp-2', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 22, errorClass: 'none' },
+          ],
+        }),
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterF1, nowMs: t0 });
+      }
+
+      // Unplanned node MUST light up node_current_states with sourcePlanId=null!
+      const unplannedCur = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_f1_unplanned'))
+        .get();
+      expect(unplannedCur).toBeDefined();
+      expect(unplannedCur?.status).toBe('healthy');
+      expect(unplannedCur?.sourcePlanId).toBeNull();
+      expect(unplannedCur?.lastBatchId).toBe(triggered.batchId);
+
+      // node_plan_states MUST remain completely untouched!
+      const planStates = await db.select().from(nodePlanStates).all();
+      expect(planStates).toHaveLength(0);
+
+      // Plan-owned node_current_states row MUST NEVER be overwritten!
+      const ownedCur = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_f1_plan_owned'))
+        .get();
+      expect(ownedCur?.sourcePlanId).toBe('plan_f1_other');
+      expect(ownedCur?.status).toBe('gfw_blocked');
+      expect(ownedCur?.gfwBlockScope).toBe('port_blocked');
+    });
+
+    it('Final Fix Wave (#7): tries 3rd failed CN ISP (cn_cm) when cn_ct/cn_cu lack ICMP capability and completes IPv6 two-stage block_diagnose_icmp -> block_diagnose_aux', async () => {
+      const t0 = Date.UTC(2026, 11, 21, 10, 0, 0);
+      const { testEnv, sent } = createSpyEnv();
+      const db = createDb(testEnv.DB);
+
+      await seedProvider('prov_sh_f7', 'self_hosted');
+      await seedProvider('prov_sh_os_f7', 'self_hosted');
+
+      // Only cn_cm supports ICMP in CN; cn_ct and cn_cu have supportsIcmp=0! prov_sh_os_f7 only covers overseas.
+      await db.insert(selfHostedAgents).values([
+        {
+          id: 'agent_f7_ct',
+          providerAccountId: 'prov_sh_f7',
+          name: 'F7 CT NoICMP',
+          probeGroup: 'cn_ct',
+          baseUrl: 'https://f7-ct.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-ct',
+            selfHostedAgentSecretAad('agent_f7_ct'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 0,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'agent_f7_cu',
+          providerAccountId: 'prov_sh_f7',
+          name: 'F7 CU NoICMP',
+          probeGroup: 'cn_cu',
+          baseUrl: 'https://f7-cu.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-cu',
+            selfHostedAgentSecretAad('agent_f7_cu'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 0,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'agent_f7_cm',
+          providerAccountId: 'prov_sh_f7',
+          name: 'F7 CM WithICMP',
+          probeGroup: 'cn_cm',
+          baseUrl: 'https://f7-cm.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-cm',
+            selfHostedAgentSecretAad('agent_f7_cm'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 1,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'agent_f7_os',
+          providerAccountId: 'prov_sh_os_f7',
+          name: 'F7 Overseas WithICMP',
+          probeGroup: 'overseas',
+          baseUrl: 'https://f7-os.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-os',
+            selfHostedAgentSecretAad('agent_f7_os'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 1,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+      ]);
+
+      await seedNode('n_f7_v6', '2606:4700::77', 443, {
+        detectedIpProtocol: 'ipv6',
+        ipProtocolSource: 'literal',
+        dnsResolvedIpv6Json: JSON.stringify(['2606:4700::77']),
+      });
+      await db
+        .update(nodes)
+        .set({ auxDiagnosticPortsJson: JSON.stringify([80]) })
+        .where(eq(nodes.id, 'n_f7_v6'));
+
+      const triggered = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_f7_v6'],
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_sh_f7',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm'], limitPerGroup: 1, ipVersion: 6 },
+              },
+              {
+                providerAccountId: 'prov_sh_os_f7',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1, ipVersion: 6 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+          thresholds: ThresholdsSchema.parse({
+            failConfirmRounds: 1,
+            enableGfwBlockScopeDiagnosis: true,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      const adapterF7 = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: 'self_hosted',
+        getCapabilities: () => DEFAULT_SH_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req: SubmitCheckRequest) => {
+          const groups = req.probeSelection.groups ?? ['other'];
+          if (req.checkType === 'icmp_ping') {
+            // Stage 1: both CN (cn_cm) and overseas ICMP fail -> triggers Stage 2 block_diagnose_aux!
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g) => ({
+                probeCode: `${account.id}-${g}-icmp`,
+                probeGroup: g,
+                ipVersion: 6,
+                success: false,
+                rttAvgMs: null,
+                errorClass: 'timeout',
+              })),
+            };
+          }
+          if (req.targetPort === 80) {
+            // Stage 2 aux port 80: CN succeeds -> proves port_blocked!
+            return {
+              mode: 'sync',
+              immediateObservations: groups.map((g) => ({
+                probeCode: `${account.id}-${g}-aux`,
+                probeGroup: g,
+                ipVersion: 6,
+                success: true,
+                rttAvgMs: 45,
+                errorClass: 'none',
+              })),
+            };
+          }
+          // Primary TCPing on 443: all 3 CN groups fail, overseas succeeds
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => ({
+              probeCode: `${account.id}-${g}-tcp`,
+              probeGroup: g,
+              ipVersion: 6,
+              success: g === 'overseas',
+              rttAvgMs: g === 'overseas' ? 20 : null,
+              errorClass: g === 'overseas' ? 'none' : 'target_unreachable',
+            })),
+          };
+        },
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 20) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: adapterF7, nowMs: t0 });
+      }
+
+      const allTasks = await db
+        .select()
+        .from(checkTasks)
+        .where(eq(checkTasks.batchId, triggered.batchId))
+        .all();
+
+      // Stage 1: CN ICMP MUST have picked cn_cm (3rd failed CN group) after skipping ICMP-incapable cn_ct & cn_cu!
+      const icmpTasks = allTasks.filter((t) => t.phase === 'block_diagnose_icmp');
+      const cnIcmpTask = icmpTasks.find((t) => t.providerAccountId === 'prov_sh_f7');
+      expect(cnIcmpTask).toBeDefined();
+      expect(cnIcmpTask?.targetIpVersion).toBe(6);
+      const cnIcmpSel = JSON.parse(cnIcmpTask!.probeSelectionJson) as { groups?: string[] };
+      expect(cnIcmpSel.groups).toEqual(['cn_cm']);
+
+      // Stage 2: IPv6 block_diagnose_aux MUST have run on aux port 80!
+      const auxTasks = allTasks.filter((t) => t.phase === 'block_diagnose_aux');
+      expect(auxTasks.length).toBeGreaterThanOrEqual(1);
+      expect(auxTasks[0]?.targetIpVersion).toBe(6);
+      expect(auxTasks[0]?.targetPort).toBe(80);
+      expect(auxTasks[0]?.targetKey.startsWith('aux:')).toBe(true);
+
+      // Final verdict MUST resolve to gfw_blocked + port_blocked via Stage 2 aux success!
+      const summary = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, triggered.batchId))
+        .get();
+      expect(summary?.status).toBe('gfw_blocked');
+      expect(summary?.gfwBlockScope).toBe('port_blocked');
+    });
+
+    it('Final Fix Wave (#6): persists verdict.gfwBlockScope/remediationHint on node_batch_summaries when mutateHysteresis=1 (none on Round 1 observing, port_blocked on confirmed Dual-Stack Row 6)', async () => {
+      const t0 = Date.UTC(2026, 11, 21, 11, 0, 0);
+      const { testEnv, sent } = createSpyEnv();
+      const db = createDb(testEnv.DB);
+
+      await seedProvider('prov_sh_f6', 'self_hosted');
+      await seedProvider('prov_gp_f6', 'globalping');
+      await db.insert(selfHostedAgents).values([
+        {
+          id: 'ag_f6_ct',
+          providerAccountId: 'prov_sh_f6',
+          name: 'F6 CT',
+          probeGroup: 'cn_ct',
+          baseUrl: 'https://f6-ct.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-f6-ct',
+            selfHostedAgentSecretAad('ag_f6_ct'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 1,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'ag_f6_cu',
+          providerAccountId: 'prov_sh_f6',
+          name: 'F6 CU',
+          probeGroup: 'cn_cu',
+          baseUrl: 'https://f6-cu.example.com',
+          secretEncrypted: await encryptSecret(
+            env.APP_MASTER_KEY,
+            's-f6-cu',
+            selfHostedAgentSecretAad('ag_f6_cu'),
+          ),
+          enabled: 1,
+          online: 1,
+          supportsIpv6: 1,
+          supportsIcmp: 1,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+      ]);
+
+      // Part A: Round 1 observing (failConfirmRounds=2) with same-batch ICMP success (candidate=gfw_blocked+port_blocked, confirmed=healthy+none)
+      await seedNode('n_f6_r1', 'r1-f6.example.com', 443, {
+        detectedIpProtocol: 'ipv4',
+        ipProtocolSource: 'dns_a_only',
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.61']),
+      });
+      await db.insert(checkPlans).values({
+        id: 'plan_f6_r1',
+        name: 'Plan F6 Round 1',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_f6_r1'] }),
+        cronExpr: '*/30 * * * *',
+        timezone: 'Asia/Shanghai',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping', 'icmp_ping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_sh_f6',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_f6',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(
+          ThresholdsSchema.parse({ failConfirmRounds: 2, enableGfwBlockScopeDiagnosis: true }),
+        ),
+        createdAt: t0 - 60_000,
+        updatedAt: t0 - 60_000,
+      });
+
+      const r1Trig = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_plan',
+          planId: 'plan_f6_r1',
+          mutateHysteresis: true,
+          sendNotifications: false,
+        },
+        { nowMs: t0 },
+      );
+
+      const r1Adapter = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'self_hosted' | 'globalping',
+        getCapabilities: () =>
+          account.providerType === 'self_hosted' ? DEFAULT_SH_CAPS : DEFAULT_GP_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req: SubmitCheckRequest) => {
+          const groups = req.probeSelection.groups ?? ['other'];
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => ({
+              probeCode: `${account.id}-${g}`,
+              probeGroup: g,
+              ipVersion: 4,
+              // TCP fails CN / passes OS; ICMP passes CN+OS -> candidate is gfw_blocked + port_blocked
+              success: req.checkType === 'icmp_ping' || g === 'overseas',
+              rttAvgMs: req.checkType === 'icmp_ping' || g === 'overseas' ? 20 : null,
+              errorClass: req.checkType === 'icmp_ping' || g === 'overseas' ? 'none' : 'target_unreachable',
+            })),
+          };
+        },
+      });
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: r1Adapter, nowMs: t0 });
+      }
+
+      // Round 1 observing: confirmedStatus is healthy -> node_batch_summaries MUST persist gfwBlockScope='none' & remediationHint=null!
+      const r1Summary = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, r1Trig.batchId))
+        .get();
+      expect(r1Summary?.status).toBe('healthy');
+      expect(r1Summary?.gfwBlockScope).toBe('none');
+      expect(r1Summary?.remediationHint).toBeNull();
+      expect(r1Summary?.explanationText).toContain('滞回观察中');
+
+      // Part B: Confirmed Dual-Stack Row 6 (IPv4 gfw_blocked + port_blocked, IPv6 endpoint_unreachable)
+      await seedNode('n_f6_dual6', 'dual-f6.example.com', 443, {
+        detectedIpProtocol: 'dual_stack',
+        ipProtocolSource: 'dns_dual',
+        dnsResolvedIpv4Json: JSON.stringify(['203.0.113.66']),
+        dnsResolvedIpv6Json: JSON.stringify(['2606:4700::66']),
+      });
+      await db.insert(checkPlans).values({
+        id: 'plan_f6_dual6',
+        name: 'Plan F6 Dual Row 6',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'nodes', nodeIds: ['n_f6_dual6'] }),
+        cronExpr: '*/30 * * * *',
+        timezone: 'Asia/Shanghai',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping', 'icmp_ping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_sh_f6',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu'], limitPerGroup: 1 },
+              },
+              {
+                providerAccountId: 'prov_gp_f6',
+                checkTypes: ['tcping', 'icmp_ping'],
+                probeSelection: { groups: ['overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(
+          ThresholdsSchema.parse({
+            failConfirmRounds: 1,
+            enableGfwBlockScopeDiagnosis: true,
+            dualStackPolicy: 'dual_both',
+          }),
+        ),
+        createdAt: t0 - 60_000,
+        updatedAt: t0 - 60_000,
+      });
+
+      const dualTrig = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_plan',
+          planId: 'plan_f6_dual6',
+          mutateHysteresis: true,
+          sendNotifications: false,
+        },
+        { nowMs: t0 + 1_000 },
+      );
+
+      const dualAdapter = (account: { id: string; providerType: string }): ProbeProviderAdapter => ({
+        type: account.providerType as 'self_hosted' | 'globalping',
+        getCapabilities: () =>
+          account.providerType === 'self_hosted' ? DEFAULT_SH_CAPS : DEFAULT_GP_CAPS,
+        listProbes: async () => [],
+        getQuota: async () => null,
+        pollResult: async () => ({ status: 'completed', observations: [] }),
+        submitCheck: async (_ctx, req: SubmitCheckRequest) => {
+          const groups = req.probeSelection.groups ?? ['other'];
+          const ipVer: 4 | 6 = req.ipVersion === 6 ? 6 : 4;
+          return {
+            mode: 'sync',
+            immediateObservations: groups.map((g) => {
+              // IPv4: TCP fails CN / passes OS, ICMP passes -> gfw_blocked + port_blocked
+              // IPv6: TCP fails everywhere (CN + OS) -> endpoint_unreachable
+              const ok =
+                ipVer === 4
+                  ? req.checkType === 'icmp_ping' || g === 'overseas'
+                  : false;
+              return {
+                probeCode: `${account.id}-${g}-v${ipVer}`,
+                probeGroup: g,
+                ipVersion: ipVer,
+                success: ok,
+                rttAvgMs: ok ? 25 : null,
+                errorClass: ok ? 'none' : 'target_unreachable',
+              };
+            }),
+          };
+        },
+      });
+
+      guard = 0;
+      while (sent.length > 0 && guard < 20) {
+        guard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, { adapterFactory: dualAdapter, nowMs: t0 + 1_000 });
+      }
+
+      const dualSummary = await db
+        .select()
+        .from(nodeBatchSummaries)
+        .where(eq(nodeBatchSummaries.batchId, dualTrig.batchId))
+        .get();
+      const dualPlanState = await db
+        .select()
+        .from(nodePlanStates)
+        .where(eq(nodePlanStates.nodeId, 'n_f6_dual6'))
+        .get();
+      const dualCurState = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_f6_dual6'))
+        .get();
+
+      expect(dualSummary?.status).toBe('endpoint_unreachable');
+      expect(dualSummary?.gfwBlockScope).toBe('port_blocked');
+      expect(dualSummary?.remediationHint).toBeTruthy();
+      expect(dualPlanState?.status).toBe('endpoint_unreachable');
+      expect(dualPlanState?.gfwBlockScope).toBe('port_blocked');
+      expect(dualCurState?.status).toBe('endpoint_unreachable');
+      expect(dualCurState?.gfwBlockScope).toBe('port_blocked');
+    });
+  });
 });
+
 

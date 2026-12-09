@@ -1,6 +1,7 @@
 import type {
   BillingModel,
   CheckType,
+  Ipv6Mode,
   NormalizedObservation,
   ObservationErrorClass,
   ProbeGroup,
@@ -11,6 +12,7 @@ import { type Logger, redactSensitive } from '../security/redact';
 export type {
   BillingModel,
   CheckType,
+  Ipv6Mode,
   NormalizedObservation,
   ObservationErrorClass,
   ProbeGroup,
@@ -121,6 +123,7 @@ export interface SubmitCheckRequest {
   targetPort?: number;
   targetSni?: string;
   ipVersion?: 4 | 6 | 'auto';
+  resolvedTargetIp?: string | null;
   probeSelection: ProbeSelection;
   timeoutMs: number;
 }

@@ -2,8 +2,10 @@ import { z } from 'zod';
 import {
   CfPlanSchema,
   CheckStrategySchema,
+  DualStackPolicySchema,
   ProviderTypeSchema,
   type CfPlan,
+  type DualStackPolicy,
   type ProviderType,
   type TrafficLightStatus,
 } from '../types/domain';
@@ -14,6 +16,13 @@ export const QUEUE_OPS_PER_MESSAGE = 3;
 export const CRON_REQUESTS_PER_DAY = 1440;
 export const DAYS_PER_MONTH = 30;
 export const MINUTES_PER_DAY = 1440;
+export const DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO = 0.05;
+export const GFW_DIAGNOSE_CN_ICMP_PROBES = 2;
+export const GFW_DIAGNOSE_OVERSEAS_ICMP_PROBES = 1;
+export const GFW_DIAGNOSE_ICMP_PROBES_PER_TARGET =
+  GFW_DIAGNOSE_CN_ICMP_PROBES + GFW_DIAGNOSE_OVERSEAS_ICMP_PROBES;
+export const WORKER_DOH_ZERO_CREDITS_NOTE =
+  'Worker DoH（Cloudflare / AliDNS）协议识别消耗 0 第三方拨测额度';
 
 export const D1_WRITE_AMPLIFICATION = {
   /** probe_observations (table + 2 indexes) = 3 row writes per observation */
@@ -98,6 +107,11 @@ export const CostPlanInputSchema = z.object({
 export type CostPlanInput = z.input<typeof CostPlanInputSchema>;
 export type ParsedCostPlanInput = z.output<typeof CostPlanInputSchema>;
 
+function clampUnitRatio(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
 export const CostEstimateInputSchema = z
   .object({
     nodeCount: z.number().int().min(0),
@@ -107,6 +121,9 @@ export const CostEstimateInputSchema = z
     avgUiReqDay: z.number().nonnegative().default(200),
     warnPct: z.number().min(1).max(100).default(60),
     dangerPct: z.number().min(1).max(100).default(85),
+    dualStackNodeRatio: z.number().default(0).transform(clampUnitRatio),
+    dualStackPolicy: DualStackPolicySchema.default('dual_both'),
+    gfwBlockDiagnoseRatio: z.number().default(0).transform(clampUnitRatio),
     plans: z.array(CostPlanInputSchema).default([]),
   })
   .refine((v) => v.warnPct <= v.dangerPct, {
@@ -166,6 +183,7 @@ export interface SelfHostedEstimate {
 export interface CreditProviderCostEstimate {
   primaryDailyCredits: number;
   reviewDailyCredits: number;
+  diagnoseDailyCredits: number;
   dailyCredits: number;
   monthlyCredits: number;
   freeQuotaMonthly: number;
@@ -182,9 +200,25 @@ export interface ProvidersCostEstimate {
   tcptest: CreditProviderCostEstimate;
 }
 
+export interface DohCostSummary {
+  thirdPartyCreditsPerDay: 0;
+  thirdPartyCreditsMonthly: 0;
+  note: string;
+}
+
+export interface CostDiagnosticsSummary {
+  dualStackNodeRatio: number;
+  dualStackPolicy: DualStackPolicy;
+  dualStackMultiplier: number;
+  gfwBlockDiagnoseRatio: number;
+  gfwDiagnoseDailyIcmpProbes: number;
+}
+
 export interface CostEstimateOutput {
   cloudflare: CloudflareQuotaEstimate;
   providers: ProvidersCostEstimate;
+  doh: DohCostSummary;
+  diagnostics: CostDiagnosticsSummary;
   thresholds: {
     warnPct: number;
     dangerPct: number;
@@ -208,6 +242,9 @@ export const ZERO_COST_RECOMMENDED_PRESET: CostEstimateInput = {
   avgUiReqDay: 200,
   warnPct: 60,
   dangerPct: 85,
+  dualStackNodeRatio: 0,
+  dualStackPolicy: 'dual_both',
+  gfwBlockDiagnoseRatio: DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
   plans: [
     {
       name: '零成本推荐主计划（每 2 小时）',
@@ -323,6 +360,7 @@ export function estimateProviderPollCount(
 interface CreditAccumulator {
   primaryDailyCredits: number;
   reviewDailyCredits: number;
+  diagnoseDailyCredits: number;
   freeQuotaMonthly?: number;
   unitPrice?: number;
   currency?: string;
@@ -345,7 +383,8 @@ function absorbCreditAccountMeta(acc: CreditAccumulator, entry: CostProviderEntr
 }
 
 function finalizeCreditEstimate(acc: CreditAccumulator): CreditProviderCostEstimate {
-  const dailyCreditsRaw = acc.primaryDailyCredits + acc.reviewDailyCredits;
+  const dailyCreditsRaw =
+    acc.primaryDailyCredits + acc.reviewDailyCredits + acc.diagnoseDailyCredits;
   const monthlyCreditsRaw = dailyCreditsRaw * DAYS_PER_MONTH;
   const freeQuotaMonthly = acc.freeQuotaMonthly ?? 0;
   const unitPrice = acc.unitPrice ?? 0;
@@ -355,6 +394,7 @@ function finalizeCreditEstimate(acc: CreditAccumulator): CreditProviderCostEstim
   return {
     primaryDailyCredits: round4(acc.primaryDailyCredits),
     reviewDailyCredits: round4(acc.reviewDailyCredits),
+    diagnoseDailyCredits: round4(acc.diagnoseDailyCredits),
     dailyCredits: round4(dailyCreditsRaw),
     monthlyCredits: round4(monthlyCreditsRaw),
     freeQuotaMonthly: round4(freeQuotaMonthly),
@@ -365,10 +405,24 @@ function finalizeCreditEstimate(acc: CreditAccumulator): CreditProviderCostEstim
   };
 }
 
+function pickDiagnoseProvider(
+  pool: readonly CostProviderEntry[],
+  preferredOrder: readonly ProviderType[],
+): CostProviderEntry | null {
+  for (const type of preferredOrder) {
+    const found = pool.find((entry) => entry.type === type);
+    if (found) return found;
+  }
+  return pool[0] ?? null;
+}
+
 export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput {
   const parsed = CostEstimateInputSchema.parse(input);
   const limits = CLOUDFLARE_LIMITS[parsed.cfPlan];
   const topEffectiveTargets = computeEffectiveTargets(parsed.nodeCount, parsed.dedupRatio);
+  const dualStackMultiplier =
+    parsed.dualStackPolicy === 'dual_both' ? 1 + parsed.dualStackNodeRatio : 1;
+  const gfwDiagnoseRatio = parsed.gfwBlockDiagnoseRatio;
 
   let submitMsgsDayRaw = 0;
   let pollMsgsDayRaw = 0;
@@ -378,6 +432,7 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
   let dailyObsRaw = 0;
   let dailyTasksRaw = 0;
   let dailyNodeUpdatesRaw = 0;
+  let gfwDiagnoseDailyIcmpProbesRaw = 0;
 
   let globalpingDailyTestsRaw = 0;
   let globalpingPeakTestsPerRunRaw = 0;
@@ -386,10 +441,26 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
 
   let selfHostedDailyConnectionsRaw = 0;
 
-  const btAcc: CreditAccumulator = { primaryDailyCredits: 0, reviewDailyCredits: 0 };
-  const tcptestAcc: CreditAccumulator = { primaryDailyCredits: 0, reviewDailyCredits: 0 };
-  const btDisabledMeta: CreditAccumulator = { primaryDailyCredits: 0, reviewDailyCredits: 0 };
-  const tcptestDisabledMeta: CreditAccumulator = { primaryDailyCredits: 0, reviewDailyCredits: 0 };
+  const btAcc: CreditAccumulator = {
+    primaryDailyCredits: 0,
+    reviewDailyCredits: 0,
+    diagnoseDailyCredits: 0,
+  };
+  const tcptestAcc: CreditAccumulator = {
+    primaryDailyCredits: 0,
+    reviewDailyCredits: 0,
+    diagnoseDailyCredits: 0,
+  };
+  const btDisabledMeta: CreditAccumulator = {
+    primaryDailyCredits: 0,
+    reviewDailyCredits: 0,
+    diagnoseDailyCredits: 0,
+  };
+  const tcptestDisabledMeta: CreditAccumulator = {
+    primaryDailyCredits: 0,
+    reviewDailyCredits: 0,
+    diagnoseDailyCredits: 0,
+  };
 
   let hasEligibleQueueSaverPlan = false;
   let hasNonQueueSaverAsyncPlan = false;
@@ -430,6 +501,7 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
     if (effectiveTargets <= 0) {
       continue;
     }
+    const effectiveFamilyTargets = effectiveTargets * dualStackMultiplier;
 
     const qSave = plan.queueSaverMode ? 1 : 0;
 
@@ -444,6 +516,8 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
     let planPrimaryPollPerRun = 0;
     let planReviewSubmitPerRun = 0;
     let planReviewPollPerRun = 0;
+    let planDiagnoseSubmitPerRun = 0;
+    let planDiagnosePollPerRun = 0;
 
     let planPrimaryObsPerTarget = 0;
     let planReviewObsPerTarget = 0;
@@ -452,10 +526,11 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
 
     let planGlobalpingPrimaryTests = 0;
     let planGlobalpingReviewTests = 0;
+    let planGlobalpingDiagnoseDailyTests = 0;
     let planHasAsyncProvider = false;
 
     for (const provider of activePrimary) {
-      const taskCount = effectiveTargets * provider.checkTypesCount;
+      const taskCount = effectiveFamilyTargets * provider.checkTypesCount;
       const chunks = safeCeil(taskCount / plan.chunkSize);
       const pollCount = estimateProviderPollCount(
         provider.type,
@@ -474,7 +549,7 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
       planPrimaryObsPerTarget += obsPerTarget;
       planPrimaryTasksPerTarget += provider.checkTypesCount;
 
-      const probeCallsPerRun = effectiveTargets * obsPerTarget;
+      const probeCallsPerRun = effectiveFamilyTargets * obsPerTarget;
       if (provider.type === 'globalping') {
         activeGlobalpingEntries.push(provider);
         planGlobalpingPrimaryTests += probeCallsPerRun;
@@ -488,7 +563,7 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
     }
 
     for (const provider of activeReview) {
-      const taskCount = effectiveTargets * provider.checkTypesCount;
+      const taskCount = effectiveFamilyTargets * provider.checkTypesCount;
       const chunks = safeCeil(taskCount / plan.chunkSize);
       const pollCount = estimateProviderPollCount(
         provider.type,
@@ -507,7 +582,7 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
       planReviewObsPerTarget += betaEff * obsPerTarget;
       planReviewTasksPerTarget += betaEff * provider.checkTypesCount;
 
-      const probeCallsPerRun = effectiveTargets * obsPerTarget;
+      const probeCallsPerRun = effectiveFamilyTargets * obsPerTarget;
       if (provider.type === 'globalping') {
         activeGlobalpingEntries.push(provider);
         planGlobalpingReviewTests += probeCallsPerRun;
@@ -520,6 +595,71 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
       }
     }
 
+    // On-demand GFW block scope diagnosis (Spec §5.4 / §8.2):
+    // 2 CN ICMP + 1 overseas ICMP = 3 probes on confirmed GFW-blocked targets only.
+    let planDiagnoseDailyObs = 0;
+    let planDiagnoseDailyTasks = 0;
+    if (gfwDiagnoseRatio > 0) {
+      const pool = [...activeReview, ...activePrimary];
+      const cnDiagProvider = pickDiagnoseProvider(pool, [
+        'self_hosted',
+        'bt_probe',
+        'tcptest',
+        'globalping',
+      ]);
+      const overseasDiagProvider = pickDiagnoseProvider(pool, [
+        'globalping',
+        'self_hosted',
+        'bt_probe',
+        'tcptest',
+      ]);
+
+      if (cnDiagProvider && overseasDiagProvider) {
+        const diagTargetsPerRun = effectiveFamilyTargets * gfwDiagnoseRatio;
+        const diagTargetsDay = plan.runsPerDay * diagTargetsPerRun;
+        const diagIcmpProbesDay = diagTargetsDay * GFW_DIAGNOSE_ICMP_PROBES_PER_TARGET;
+        gfwDiagnoseDailyIcmpProbesRaw += diagIcmpProbesDay;
+        planDiagnoseDailyObs = diagIcmpProbesDay;
+
+        const legs: Array<{ provider: CostProviderEntry; probes: number }> =
+          cnDiagProvider.type === overseasDiagProvider.type
+            ? [{ provider: cnDiagProvider, probes: GFW_DIAGNOSE_ICMP_PROBES_PER_TARGET }]
+            : [
+                { provider: cnDiagProvider, probes: GFW_DIAGNOSE_CN_ICMP_PROBES },
+                { provider: overseasDiagProvider, probes: GFW_DIAGNOSE_OVERSEAS_ICMP_PROBES },
+              ];
+
+        planDiagnoseDailyTasks = diagTargetsDay * legs.length;
+
+        for (const leg of legs) {
+          const chunks = safeCeil(effectiveFamilyTargets / plan.chunkSize);
+          const pollCount = estimateProviderPollCount(
+            leg.provider.type,
+            plan.pollIntervalSec,
+            plan.maxPollAttempts,
+            leg.provider.avgFinishSec,
+          );
+          if (pollCount > 0) {
+            planHasAsyncProvider = true;
+          }
+          planDiagnoseSubmitPerRun += gfwDiagnoseRatio * chunks;
+          planDiagnosePollPerRun += gfwDiagnoseRatio * chunks * (1 - qSave) * pollCount;
+
+          const legCallsDay = diagTargetsDay * leg.probes;
+          if (leg.provider.type === 'globalping') {
+            activeGlobalpingEntries.push(leg.provider);
+            planGlobalpingDiagnoseDailyTests += legCallsDay;
+          } else if (leg.provider.type === 'self_hosted') {
+            selfHostedDailyConnectionsRaw += legCallsDay;
+          } else if (leg.provider.type === 'bt_probe') {
+            btAcc.diagnoseDailyCredits += legCallsDay;
+          } else if (leg.provider.type === 'tcptest') {
+            tcptestAcc.diagnoseDailyCredits += legCallsDay;
+          }
+        }
+      }
+    }
+
     if (planHasAsyncProvider && !plan.queueSaverMode) {
       hasNonQueueSaverAsyncPlan = true;
       if (plan.pollIntervalSec >= 60) {
@@ -527,19 +667,28 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
       }
     }
 
-    submitMsgsDayRaw += plan.runsPerDay * (planPrimarySubmitPerRun + planReviewSubmitPerRun);
-    pollMsgsDayRaw += plan.runsPerDay * (planPrimaryPollPerRun + planReviewPollPerRun);
+    submitMsgsDayRaw +=
+      plan.runsPerDay * (planPrimarySubmitPerRun + planReviewSubmitPerRun + planDiagnoseSubmitPerRun);
+    pollMsgsDayRaw +=
+      plan.runsPerDay * (planPrimaryPollPerRun + planReviewPollPerRun + planDiagnosePollPerRun);
     finalizeMsgsDayRaw += plan.runsPerDay * 1;
     notifyMsgsDayRaw += plan.runsPerDay * plan.notifyMsgsPerRun;
 
     dailyObsRaw +=
-      plan.runsPerDay * effectiveTargets * (planPrimaryObsPerTarget + planReviewObsPerTarget);
+      plan.runsPerDay *
+        effectiveFamilyTargets *
+        (planPrimaryObsPerTarget + planReviewObsPerTarget) +
+      planDiagnoseDailyObs;
     dailyTasksRaw +=
-      plan.runsPerDay * effectiveTargets * (planPrimaryTasksPerTarget + planReviewTasksPerTarget);
+      plan.runsPerDay *
+        effectiveFamilyTargets *
+        (planPrimaryTasksPerTarget + planReviewTasksPerTarget) +
+      planDiagnoseDailyTasks;
     dailyNodeUpdatesRaw += plan.runsPerDay * planNodeCount;
 
     globalpingDailyTestsRaw +=
-      plan.runsPerDay * (planGlobalpingPrimaryTests + betaEff * planGlobalpingReviewTests);
+      plan.runsPerDay * (planGlobalpingPrimaryTests + betaEff * planGlobalpingReviewTests) +
+      planGlobalpingDiagnoseDailyTests;
     globalpingPeakTestsPerRunRaw += planGlobalpingPrimaryTests + planGlobalpingReviewTests;
   }
 
@@ -750,6 +899,18 @@ export function estimateSystemCost(input: CostEstimateInput): CostEstimateOutput
       },
       btProbe,
       tcptest,
+    },
+    doh: {
+      thirdPartyCreditsPerDay: 0,
+      thirdPartyCreditsMonthly: 0,
+      note: WORKER_DOH_ZERO_CREDITS_NOTE,
+    },
+    diagnostics: {
+      dualStackNodeRatio: round4(parsed.dualStackNodeRatio),
+      dualStackPolicy: parsed.dualStackPolicy,
+      dualStackMultiplier: round4(dualStackMultiplier),
+      gfwBlockDiagnoseRatio: round4(gfwDiagnoseRatio),
+      gfwDiagnoseDailyIcmpProbes: round4(gfwDiagnoseDailyIcmpProbesRaw),
     },
     thresholds: {
       warnPct: parsed.warnPct,

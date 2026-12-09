@@ -4,6 +4,7 @@ import {
   CheckTypeSchema,
   CostEstimateInputSchema,
   CostPlanInputSchema,
+  DualStackPolicySchema,
   PollingConfigSchema,
   StagesConfigSchema,
   ThresholdsSchema,
@@ -32,6 +33,8 @@ import {
   CfAccessModeSchema,
   type ApiAppEnv,
   type CfAccessSettingsDoc,
+  type RuntimeSettingsDoc,
+  assertSafePublicUrlNoCredentials,
   buildLiveCostEstimateInput,
   chunkArray,
   formatZodIssues,
@@ -55,7 +58,7 @@ import { formatAgentRow, formatProviderRow } from './providers';
 import { formatSubscriptionRow } from './subscriptions';
 
 const D1_IN_CHUNK_SIZE = 50;
-const D1_NODE_INSERT_CHUNK_SIZE = 5; // 5 * 18 cols = 90 bound params (< 100 D1 limit)
+const D1_NODE_INSERT_CHUNK_SIZE = 3; // 3 * 27 cols = 81 bound params (< 100 D1 limit)
 
 const ControlTargetSchema = z.object({
   host: z.string().trim().min(1).max(255),
@@ -77,8 +80,10 @@ const RuntimePatchSchema = z.object({
   queueSaverMode: z.boolean().optional(),
   controlTargets: z
     .object({
-      domestic: z.array(ControlTargetSchema).min(1).max(10),
-      overseas: z.array(ControlTargetSchema).min(1).max(10),
+      domestic: z.array(ControlTargetSchema).min(1).max(10).optional(),
+      overseas: z.array(ControlTargetSchema).min(1).max(10).optional(),
+      domesticV6: z.array(ControlTargetSchema).min(1).max(10).optional(),
+      overseasV6: z.array(ControlTargetSchema).min(1).max(10).optional(),
     })
     .optional(),
   retentionDays: z
@@ -88,7 +93,63 @@ const RuntimePatchSchema = z.object({
       daily: z.number().int().min(7).max(3650).optional(),
     })
     .optional(),
+  dohEndpoints: z.array(z.string().trim().min(1).max(512)).min(1).max(6).optional(),
+  dnsCacheDefaultTtlSec: z.number().int().min(300).max(86400).optional(),
+  defaultDualStackPolicy: DualStackPolicySchema.optional(),
+  globalAuxDiagnosticPorts: z.array(z.number().int().min(1).max(65535)).max(10).optional(),
+  ipv6FallbackProviderIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
 });
+
+function mergeAndValidateRuntimePatch(
+  current: RuntimeSettingsDoc,
+  patch: z.output<typeof RuntimePatchSchema>,
+): RuntimeSettingsDoc {
+  let nextDohEndpoints = current.dohEndpoints;
+  if (patch.dohEndpoints !== undefined) {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const rawUrl of patch.dohEndpoints) {
+      const parsed = assertSafePublicUrlNoCredentials(rawUrl);
+      if (parsed.protocol !== 'https:') {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          `DoH endpoint must use HTTPS: ${rawUrl}`,
+        );
+      }
+      const normalized = parsed.toString();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        deduped.push(normalized);
+      }
+    }
+    nextDohEndpoints = deduped;
+  }
+
+  return {
+    ...current,
+    ...patch,
+    dohEndpoints: nextDohEndpoints,
+    globalAuxDiagnosticPorts:
+      patch.globalAuxDiagnosticPorts !== undefined
+        ? [...new Set(patch.globalAuxDiagnosticPorts)]
+        : current.globalAuxDiagnosticPorts,
+    ipv6FallbackProviderIds:
+      patch.ipv6FallbackProviderIds !== undefined
+        ? [...new Set(patch.ipv6FallbackProviderIds)]
+        : current.ipv6FallbackProviderIds,
+    controlTargets: {
+      domestic: patch.controlTargets?.domestic ?? current.controlTargets.domestic,
+      overseas: patch.controlTargets?.overseas ?? current.controlTargets.overseas,
+      domesticV6: patch.controlTargets?.domesticV6 ?? current.controlTargets.domesticV6,
+      overseasV6: patch.controlTargets?.overseasV6 ?? current.controlTargets.overseasV6,
+    },
+    retentionDays: {
+      ...current.retentionDays,
+      ...(patch.retentionDays ?? {}),
+    },
+  };
+}
 
 const CostModelPatchSchema = z.object({
   cfPlan: CfPlanSchema.optional(),
@@ -124,6 +185,9 @@ const CostEstimateRequestSchema = z.object({
   avgUiReqDay: z.number().nonnegative().optional(),
   warnPct: z.number().min(1).max(100).optional(),
   dangerPct: z.number().min(1).max(100).optional(),
+  dualStackNodeRatio: z.number().finite().optional(),
+  dualStackPolicy: DualStackPolicySchema.optional(),
+  gfwBlockDiagnoseRatio: z.number().finite().optional(),
   plans: z.array(CostPlanInputSchema).optional(),
 });
 
@@ -163,15 +227,7 @@ const BackupImportPlanSchema = z.object({
     chunkSize: 8,
     queueSaverMode: false,
   }),
-  thresholds: ThresholdsSchema.default({
-    failConfirmRounds: 2,
-    recoverConfirmRounds: 2,
-    minValidProbes: 2,
-    tcpMinSuccessRatePct: 80,
-    tcpUnreachableMaxSuccessRatePct: 20,
-    groupMinSuccessRatePct: 50,
-    crossBorderMinFailedCnIsps: 2,
-  }),
+  thresholds: ThresholdsSchema.default(() => ThresholdsSchema.parse({})),
   overlapPolicy: z.enum(['skip', 'cancel_previous', 'allow']).default('skip'),
   missedRunPolicy: MissedRunPolicySchema.default('coalesce_once'),
   notificationPolicyId: z.string().min(1).nullable().optional(),
@@ -305,15 +361,7 @@ export function createSettingsRoutes(): Hono<ApiAppEnv> {
 
     let runtime = await loadRuntimeSettingsDoc(db);
     if (body.runtime) {
-      runtime = {
-        ...runtime,
-        ...body.runtime,
-        controlTargets: body.runtime.controlTargets ?? runtime.controlTargets,
-        retentionDays: {
-          ...runtime.retentionDays,
-          ...(body.runtime.retentionDays ?? {}),
-        },
-      };
+      runtime = mergeAndValidateRuntimePatch(runtime, body.runtime);
       await upsertSetting(db, 'runtime', runtime, nowMs);
       updatedKeys.push('runtime');
     }
@@ -379,6 +427,9 @@ export function createSettingsRoutes(): Hono<ApiAppEnv> {
       avgUiReqDay: body.avgUiReqDay ?? liveInput?.avgUiReqDay ?? 200,
       warnPct: body.warnPct ?? liveInput?.warnPct ?? 60,
       dangerPct: body.dangerPct ?? liveInput?.dangerPct ?? 85,
+      dualStackNodeRatio: body.dualStackNodeRatio ?? liveInput?.dualStackNodeRatio ?? 0,
+      dualStackPolicy: body.dualStackPolicy ?? liveInput?.dualStackPolicy ?? 'dual_both',
+      gfwBlockDiagnoseRatio: body.gfwBlockDiagnoseRatio ?? liveInput?.gfwBlockDiagnoseRatio ?? 0.05,
       plans: body.plans ?? liveInput?.plans ?? [],
     };
 
@@ -479,15 +530,7 @@ export function createSettingsRoutes(): Hono<ApiAppEnv> {
     let nextRuntime: Awaited<ReturnType<typeof loadRuntimeSettingsDoc>> | null = null;
     if (body.settings?.runtime) {
       const current = await loadRuntimeSettingsDoc(db);
-      nextRuntime = {
-        ...current,
-        ...body.settings.runtime,
-        controlTargets: body.settings.runtime.controlTargets ?? current.controlTargets,
-        retentionDays: {
-          ...current.retentionDays,
-          ...(body.settings.runtime.retentionDays ?? {}),
-        },
-      };
+      nextRuntime = mergeAndValidateRuntimePatch(current, body.settings.runtime);
       if (!validateIanaTimezone(nextRuntime.defaultTimezone)) {
         throw new ApiError(
           400,

@@ -8,6 +8,7 @@ import {
   Server,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { LatencyMatrixPanel } from '../components/LatencyMatrixPanel';
 import { NodeDetailDrawer } from '../components/NodeDetailDrawer';
 import {
   AlertBanner,
@@ -26,6 +27,7 @@ import {
   formatPercent,
   formatRelativeTime,
   getNodeStatusMeta,
+  GFW_BLOCK_SCOPE_META,
   NODE_STATUS_META,
   NODE_STATUS_ORDER,
   PROVIDER_TYPE_LABELS,
@@ -154,6 +156,12 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
         })}
       </div>
 
+      {/* CN 3-ISP Latency & Node Status Matrix */}
+      <LatencyMatrixPanel
+        items={data?.nodeLatencyMatrix ?? []}
+        onSelectNode={(id) => setSelectedNodeId(id)}
+      />
+
       {/* Main Split: Abnormal Nodes + Right Rail (CF Quota + Providers) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Abnormal Nodes List */}
@@ -173,6 +181,11 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                 <div className="divide-y divide-slate-100">
                   {data.abnormalNodes.map((node) => {
                     const meta = getNodeStatusMeta(node.status);
+                    const gfwScope =
+                      node.gfwBlockScope && node.gfwBlockScope !== 'none'
+                        ? GFW_BLOCK_SCOPE_META[node.gfwBlockScope]
+                        : null;
+                    const primaryGfwScope = node.status === 'gfw_blocked' ? gfwScope : null;
                     return (
                       <button
                         key={node.nodeId}
@@ -183,11 +196,16 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
+                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${primaryGfwScope ? primaryGfwScope.badgeClass : meta.badgeClass}`}
                             >
-                              <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
-                              {meta.label}
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${primaryGfwScope ? primaryGfwScope.dotClass : meta.dotClass}`}
+                              />
+                              {primaryGfwScope ? primaryGfwScope.label : meta.label}
                             </span>
+                            {!primaryGfwScope && gfwScope ? (
+                              <Badge tone="amber">{gfwScope.shortLabel}</Badge>
+                            ) : null}
                             <span className="text-sm font-medium text-[#0F172A] truncate">
                               {node.name}
                             </span>
@@ -199,6 +217,11 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                           <p className="text-xs text-slate-600 line-clamp-2">
                             {node.explanationText ?? meta.description}
                           </p>
+                          {node.remediationHint ? (
+                            <p className="text-[11px] text-amber-800 font-medium line-clamp-1">
+                              建议：{node.remediationHint}
+                            </p>
+                          ) : null}
                         </div>
                         <div className="shrink-0 text-right text-[11px] text-slate-400 tabular-nums">
                           <div>{formatRelativeTime(node.lastCheckedAt)}</div>
@@ -212,7 +235,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                 <div className="p-4">
                   <EmptyState
                     title="所有已检测节点均状态正常"
-                    description="当前没有处于部分异常、疑似跨境受限或端点不可达的节点。"
+                    description="当前没有处于部分异常、被墙或端点不可达的节点。"
                   />
                 </div>
               )}

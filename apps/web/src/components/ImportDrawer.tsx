@@ -311,8 +311,13 @@ export function ImportDrawer({ open, onClose, onImported }: ImportDrawerProps) {
                         {ep.sni ?? '—'}
                       </td>
                       <td className="px-3 py-1.5">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge tone="neutral">{ep.protocolHint ?? ep.transportFamily}</Badge>
+                          {ep.inferredIpProtocol === 'ipv6' ? (
+                            <Badge tone="cobalt">IPv6</Badge>
+                          ) : ep.inferredIpProtocol === 'ipv4' ? (
+                            <Badge tone="neutral">IPv4</Badge>
+                          ) : null}
                           {ep.probeCapability === 'udp_unsupported' ? (
                             <Badge tone="violet">暂不支持（UDP）</Badge>
                           ) : (

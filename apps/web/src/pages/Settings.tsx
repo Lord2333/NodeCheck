@@ -1,4 +1,11 @@
-import type { CfPlan, CostEstimateInput, ProbeGroup, ProviderType } from '@nodecheck/shared';
+import type {
+  CfPlan,
+  CostEstimateInput,
+  DualStackPolicy,
+  Ipv6Mode,
+  ProbeGroup,
+  ProviderType,
+} from '@nodecheck/shared';
 import {
   Activity,
   Cpu,
@@ -62,8 +69,11 @@ const PROBE_GROUPS: readonly ProbeGroup[] = ['cn_ct', 'cn_cu', 'cn_cm', 'oversea
 
 const BT_NODE_ID_RE = /^-?[1-9]\d*$/;
 
-function extractSelectedNodeIds(config: Record<string, unknown> | undefined): string[] {
-  const raw = config?.selectedNodeIds;
+function extractStringArrayField(
+  config: Record<string, unknown> | undefined,
+  field: string,
+): string[] {
+  const raw = config?.[field];
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -80,6 +90,44 @@ function extractSelectedNodeIds(config: Record<string, unknown> | undefined): st
     }
   }
   return out;
+}
+
+function extractSelectedNodeIds(config: Record<string, unknown> | undefined): string[] {
+  return extractStringArrayField(config, 'selectedNodeIds');
+}
+
+function extractIpv6Mode(config: Record<string, unknown> | undefined): Ipv6Mode {
+  const raw = config?.ipv6Mode;
+  if (raw === 'literal_pass_through' || raw === 'native_param' || raw === 'disabled') {
+    return raw;
+  }
+  return 'disabled';
+}
+
+function parseGlobalAuxPortsInput(raw: string): { ports: number[]; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ports: [], error: null };
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const token of trimmed.split(/[,，\s]+/)) {
+    const clean = token.trim();
+    if (!clean) continue;
+    if (!/^\d{1,5}$/.test(clean)) {
+      return { ports: [], error: `全局辅助诊断端口「${clean}」无效，应为 1–65535 整数。` };
+    }
+    const port = Number.parseInt(clean, 10);
+    if (port < 1 || port > 65535) {
+      return { ports: [], error: `全局辅助诊断端口「${clean}」超出 1–65535 范围。` };
+    }
+    if (!seen.has(port)) {
+      seen.add(port);
+      out.push(port);
+    }
+  }
+  if (out.length > 10) {
+    return { ports: [], error: '全局辅助诊断端口最多填写 10 个。' };
+  }
+  return { ports: out, error: null };
 }
 
 function parseManualNodeIds(raw: string): string[] {
@@ -105,6 +153,9 @@ interface LiveCalculatorDefaults {
   pollIntervalSec?: number;
   chunkSize?: number;
   queueSaverMode?: boolean;
+  dualStackNodeRatio?: number;
+  dualStackPolicy?: DualStackPolicy;
+  gfwBlockDiagnoseRatio?: number;
 }
 
 const DEFAULT_PROV_FORM = {
@@ -117,6 +168,8 @@ const DEFAULT_PROV_FORM = {
   enabled: true,
   selectedNodeIds: [] as string[],
   manualNodeIdsText: '',
+  ipv6Mode: 'disabled' as Ipv6Mode,
+  ipv6SupportedProbeCodesText: '',
 };
 
 const DEFAULT_AGENT_FORM = {
@@ -138,6 +191,7 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
   const [costModel, setCostModel] = useState<CostModelSettingsDoc | null>(null);
   const [cfAccess, setCfAccess] = useState<CfAccessSettingsDoc | null>(null);
   const [cfAccessEmailsText, setCfAccessEmailsText] = useState('');
+  const [globalAuxPortsText, setGlobalAuxPortsText] = useState('');
   const [mustChangePwd, setMustChangePwd] = useState(false);
   const [liveCostInput, setLiveCostInput] = useState<LiveCalculatorDefaults | null>(null);
   const [calculatorHydrated, setCalculatorHydrated] = useState(false);
@@ -193,6 +247,7 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       setCostModel(settingsRes.cost_model);
       setCfAccess(settingsRes.cf_access);
       setCfAccessEmailsText(settingsRes.cf_access.allowedEmails.join(', '));
+      setGlobalAuxPortsText((settingsRes.runtime.globalAuxDiagnosticPorts ?? []).join(', '));
       setMustChangePwd(settingsRes.auth.mustChangePassword);
       setProviders(providersRes.items);
 
@@ -208,6 +263,18 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
             firstPlan?.pollIntervalSec ?? settingsRes.runtime.defaultPollIntervalSec,
           chunkSize: firstPlan?.chunkSize ?? settingsRes.runtime.defaultChunkSize,
           queueSaverMode: firstPlan?.queueSaverMode ?? settingsRes.runtime.queueSaverMode,
+          dualStackNodeRatio:
+            costEstRes.input.dualStackNodeRatio !== undefined
+              ? Math.round(costEstRes.input.dualStackNodeRatio * 100) / 100
+              : 0,
+          dualStackPolicy:
+            costEstRes.input.dualStackPolicy ??
+            settingsRes.runtime.defaultDualStackPolicy ??
+            'dual_both',
+          gfwBlockDiagnoseRatio:
+            costEstRes.input.gfwBlockDiagnoseRatio !== undefined
+              ? Math.round(costEstRes.input.gfwBlockDiagnoseRatio * 100) / 100
+              : 0.05,
         });
       }
       setCalculatorHydrated(true);
@@ -258,6 +325,11 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
 
   const handleSaveRuntime = async () => {
     if (!runtime || !costModel || !cfAccess) return;
+    const parsedAux = parseGlobalAuxPortsInput(globalAuxPortsText);
+    if (parsedAux.error) {
+      setNotice({ tone: 'danger', text: parsedAux.error });
+      return;
+    }
     setSavingSettings(true);
     setNotice(null);
     const parsedAllowedEmails = cfAccessEmailsText
@@ -268,9 +340,13 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       ...cfAccess,
       allowedEmails: parsedAllowedEmails,
     };
+    const nextRuntime: RuntimeSettingsDoc =
+      runtime.globalAuxDiagnosticPorts !== undefined || parsedAux.ports.length > 0
+        ? { ...runtime, globalAuxDiagnosticPorts: parsedAux.ports }
+        : runtime;
     try {
       const updated = await api.settings.patch({
-        runtime,
+        runtime: nextRuntime,
         cost_model: costModel,
         cf_access: nextCfAccess,
       });
@@ -278,6 +354,7 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       setCostModel(updated.cost_model);
       setCfAccess(updated.cf_access);
       setCfAccessEmailsText(updated.cf_access.allowedEmails.join(', '));
+      setGlobalAuxPortsText((updated.runtime.globalAuxDiagnosticPorts ?? []).join(', '));
       setNotice({ tone: 'success', text: '全局运行参数、配额模型与数据保留期限已保存。' });
     } catch (err) {
       setNotice({
@@ -393,6 +470,14 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
         : '';
     const selectedNodeIds =
       prov.providerType === 'bt_probe' ? extractSelectedNodeIds(prov.config) : [];
+    const ipv6Mode =
+      prov.providerType === 'bt_probe' || prov.providerType === 'tcptest'
+        ? extractIpv6Mode(prov.config)
+        : 'disabled';
+    const ipv6SupportedProbeCodes =
+      prov.providerType === 'bt_probe' || prov.providerType === 'tcptest'
+        ? extractStringArrayField(prov.config, 'ipv6SupportedProbeCodes')
+        : [];
     setEditingProvider(prov);
     setProvForm({
       providerType: prov.providerType,
@@ -404,6 +489,8 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       enabled: prov.enabled,
       selectedNodeIds,
       manualNodeIdsText: '',
+      ipv6Mode,
+      ipv6SupportedProbeCodesText: ipv6SupportedProbeCodes.join(', '),
     });
     setBtProbes([]);
     setBtProbeSearch('');
@@ -438,6 +525,21 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
         return;
       }
       finalSelectedNodeIds = mergedIds;
+    }
+
+    let finalIpv6ProbeCodes: string[] = [];
+    if (effectiveProviderType === 'bt_probe' || effectiveProviderType === 'tcptest') {
+      const parsedCodes = parseManualNodeIds(provForm.ipv6SupportedProbeCodesText);
+      if (effectiveProviderType === 'bt_probe') {
+        const invalidCode = parsedCodes.find((id) => !BT_NODE_ID_RE.test(id));
+        if (invalidCode) {
+          setProvModalError(
+            `IPv6 探针节点 ID「${invalidCode}」格式无效，应为非零整数（如 1、101805 或 -840）。`,
+          );
+          return;
+        }
+      }
+      finalIpv6ProbeCodes = parsedCodes;
     }
 
     setSavingProv(true);
@@ -485,6 +587,25 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
               configPatch.selectedNodeIds = finalSelectedNodeIds;
             }
           }
+          if (
+            editingProvider.providerType === 'bt_probe' ||
+            editingProvider.providerType === 'tcptest'
+          ) {
+            const prevIpv6Mode = extractIpv6Mode(editingProvider.config);
+            if (provForm.ipv6Mode !== prevIpv6Mode) {
+              configPatch.ipv6Mode = provForm.ipv6Mode;
+            }
+            const prevIpv6Codes = extractStringArrayField(
+              editingProvider.config,
+              'ipv6SupportedProbeCodes',
+            );
+            const ipv6CodesChanged =
+              prevIpv6Codes.length !== finalIpv6ProbeCodes.length ||
+              prevIpv6Codes.some((id, idx) => id !== finalIpv6ProbeCodes[idx]);
+            if (ipv6CodesChanged) {
+              configPatch.ipv6SupportedProbeCodes = finalIpv6ProbeCodes;
+            }
+          }
           if (Object.keys(configPatch).length > 0) {
             patch.config = configPatch;
           }
@@ -505,6 +626,14 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
         }
         if (provForm.providerType === 'bt_probe' && finalSelectedNodeIds.length > 0) {
           config.selectedNodeIds = finalSelectedNodeIds;
+        }
+        if (provForm.providerType === 'bt_probe' || provForm.providerType === 'tcptest') {
+          if (provForm.ipv6Mode !== 'disabled') {
+            config.ipv6Mode = provForm.ipv6Mode;
+          }
+          if (finalIpv6ProbeCodes.length > 0) {
+            config.ipv6SupportedProbeCodes = finalIpv6ProbeCodes;
+          }
         }
         await api.providers.create({
           providerType: provForm.providerType,
@@ -840,6 +969,11 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
         }
         initialChunkSize={liveCostInput?.chunkSize ?? runtime?.defaultChunkSize ?? 8}
         initialQueueSaverMode={liveCostInput?.queueSaverMode ?? runtime?.queueSaverMode ?? false}
+        initialDualStackNodeRatio={liveCostInput?.dualStackNodeRatio ?? 0}
+        initialDualStackPolicy={
+          liveCostInput?.dualStackPolicy ?? runtime?.defaultDualStackPolicy ?? 'dual_both'
+        }
+        initialGfwBlockDiagnoseRatio={liveCostInput?.gfwBlockDiagnoseRatio ?? 0.05}
         onApplyPreset={handleApplyPresetToRuntime}
       />
 
@@ -1067,6 +1201,93 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
                   className="tabular-nums"
                 />
               </div>
+            </div>
+
+            {/* IPv6 Dual-Stack Policy & GFW Aux Diagnostic Settings */}
+            <div className="pt-3 border-t border-[#E2E8F0] space-y-2.5">
+              <div className="text-xs font-semibold text-slate-700">
+                IPv6 双栈策略与被墙辅助诊断
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="set-dual-stack-policy"
+                    className="block text-xs text-slate-600 mb-1"
+                  >
+                    默认双栈巡检策略
+                  </label>
+                  <Select
+                    id="set-dual-stack-policy"
+                    value={runtime.defaultDualStackPolicy ?? 'dual_both'}
+                    onChange={(e) =>
+                      setRuntime({
+                        ...runtime,
+                        defaultDualStackPolicy: e.target.value as DualStackPolicy,
+                      })
+                    }
+                  >
+                    <option value="dual_both">双栈并行（同时检测 IPv4 与 IPv6）</option>
+                    <option value="prefer_ipv4">优先 IPv4（仅测 IPv4）</option>
+                    <option value="prefer_ipv6">优先 IPv6（仅测 IPv6）</option>
+                  </Select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="set-global-aux-ports"
+                    className="block text-xs text-slate-600 mb-1"
+                  >
+                    全局辅助诊断端口（可选，逗号分隔，最多 10 个）
+                  </label>
+                  <Input
+                    id="set-global-aux-ports"
+                    value={globalAuxPortsText}
+                    onChange={(e) => setGlobalAuxPortsText(e.target.value)}
+                    placeholder="例如：22, 80, 443（禁 Ping 时交叉验证 IP 是否被封）"
+                    className="font-mono-code"
+                  />
+                </div>
+              </div>
+              {providers.length > 0 ? (
+                <div>
+                  <div className="text-xs text-slate-600 mb-1.5">
+                    IPv6 兜底探针供应商（当主探针不支持 IPv6 时自动回退，可选多选）
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {providers.map((prov) => {
+                      const currentIds = runtime.ipv6FallbackProviderIds ?? [];
+                      const checked = currentIds.includes(prov.id);
+                      return (
+                        <label
+                          key={prov.id}
+                          className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs cursor-pointer ${
+                            checked
+                              ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                              : 'border-[#E2E8F0] bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const nextIds = checked
+                                ? currentIds.filter((id) => id !== prov.id)
+                                : [...currentIds, prov.id];
+                              setRuntime({
+                                ...runtime,
+                                ipv6FallbackProviderIds: nextIds,
+                              });
+                            }}
+                            className="h-3.5 w-3.5 accent-[#1D4ED8]"
+                          />
+                          <span>
+                            {prov.name} ({PROVIDER_TYPE_LABELS[prov.providerType] ?? prov.providerType})
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {/* Cloudflare Access (Zero Trust) three-state toggle */}
@@ -1747,6 +1968,58 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
                     >
                       添加 ID
                     </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {provForm.providerType === 'bt_probe' || provForm.providerType === 'tcptest' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <div>
+                    <label
+                      htmlFor="prov-ipv6-mode"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      IPv6 探测模式（ipv6Mode）
+                    </label>
+                    <Select
+                      id="prov-ipv6-mode"
+                      value={provForm.ipv6Mode}
+                      onChange={(e) =>
+                        setProvForm((f) => ({
+                          ...f,
+                          ipv6Mode: e.target.value as Ipv6Mode,
+                        }))
+                      }
+                    >
+                      <option value="disabled">禁用 IPv6（默认，走兜底探针）</option>
+                      <option value="literal_pass_through">IPv6 字面量直传</option>
+                      <option value="native_param">原生 IPv6 参数</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="prov-ipv6-probes"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      支持 IPv6 的探针节点 ID（可选）
+                    </label>
+                    <Input
+                      id="prov-ipv6-probes"
+                      value={provForm.ipv6SupportedProbeCodesText}
+                      disabled={provForm.ipv6Mode === 'disabled'}
+                      onChange={(e) =>
+                        setProvForm((f) => ({
+                          ...f,
+                          ipv6SupportedProbeCodesText: e.target.value,
+                        }))
+                      }
+                      placeholder={
+                        provForm.providerType === 'bt_probe'
+                          ? '逗号分隔，如：1, 101805'
+                          : '逗号分隔的探针编码'
+                      }
+                      className="font-mono-code"
+                    />
                   </div>
                 </div>
               ) : null}

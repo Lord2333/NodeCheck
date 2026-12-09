@@ -21,6 +21,7 @@ import {
   nodeBatchSummaries,
   nodeCurrentStates,
   nodeDailyStats,
+  nodePlanStates,
   nodes,
   notificationChannels,
   notificationLogs,
@@ -29,6 +30,7 @@ import {
   selfHostedAgents,
 } from '../src/db/schema';
 import worker from '../src/index';
+import { enqueueDnsRefreshChunks } from '../src/queue/handlers';
 import { encryptSecret, sha256Hex } from '../src/security/crypto';
 import { applyInitialMigration } from './helpers/migrate';
 
@@ -670,6 +672,17 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       const planId = createPlan.json.data!.id;
       expect(createPlan.json.data!.nextRunAtUtc).toBeGreaterThan(Date.now() - 60_000);
 
+      const nowSeed = Date.now();
+      await db
+        .update(nodes)
+        .set({
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'dns_a_only',
+          dnsCheckedAt: nowSeed,
+          dnsTtlExpiresAt: nowSeed + 86_400_000 * 365,
+        })
+        .where(eq(nodes.id, hkNode.id));
+
       const runNow = await apiJson<{ batchId: string }>(`/api/v1/plans/${planId}/run-now`, {
         method: 'POST',
         cookie,
@@ -741,7 +754,7 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         batchId,
         planId,
         nodeId: hkNode.id,
-        status: 'suspected_cross_border_restricted',
+        status: 'gfw_blocked',
         ruleVersion: 'v1.0',
         cnTcpSuccessRate: 0,
         overseasTcpSuccessRate: 100,
@@ -760,7 +773,7 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       });
       await db.insert(nodeCurrentStates).values({
         nodeId: hkNode.id,
-        status: 'suspected_cross_border_restricted',
+        status: 'gfw_blocked',
         sourcePlanId: planId,
         lastBatchId: batchId,
         lastCheckedAt: nowMs,
@@ -885,7 +898,7 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       }>('/api/v1/dashboard/summary', { cookie });
       expect(summaryRes.res.status).toBe(200);
       expect(summaryRes.json.data?.nodeCounts.totalNodes).toBe(3);
-      expect(summaryRes.json.data?.nodeCounts.byStatus.suspected_cross_border_restricted).toBe(1);
+      expect(summaryRes.json.data?.nodeCounts.byStatus.gfw_blocked).toBe(1);
       expect(summaryRes.json.data?.abnormalNodes).toHaveLength(1);
       expect(summaryRes.json.data?.abnormalNodes[0]?.explanationText).toContain('疑似跨境访问受限');
       expect(summaryRes.json.data?.providers).toHaveLength(1);
@@ -2909,6 +2922,16 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         cookie,
         body: { name: 'BT Task Meta Node', host: 'bt-meta.example.com', port: 443 },
       });
+      const btMetaNow = Date.now();
+      await db
+        .update(nodes)
+        .set({
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'dns_a_only',
+          dnsCheckedAt: btMetaNow,
+          dnsTtlExpiresAt: btMetaNow + 86_400_000 * 365,
+        })
+        .where(eq(nodes.id, nodeRes.json.data!.id));
       const checkRes = await apiJson<{ batchId: string }>('/api/v1/nodes/check-now', {
         method: 'POST',
         cookie,
@@ -2923,5 +2946,837 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       expect(btTask?.providerName).toBe('BT Auto-Resume Guard');
       expect(btTask?.providerType).toBe('bt_probe');
     });
+
+    it('V0.2.1 Task 6: builds Dashboard nodeLatencyMatrix (enabled+active only, dual-stack degraded cell, GFW scope masking), refreshes DNS single & batch, preserves PATCH overrides, and returns aux: observations', async () => {
+      const db = createDb(env.DB);
+      const { cookiePair: cookie } = await loginAsAdmin();
+      const nowMs = Date.now();
+
+      // 1. Seed active enabled nodes (dual-stack partial degraded, IPv6 GFW port-blocked, healthy unchecked)
+      //    plus disabled & removed_from_source nodes that MUST be excluded from nodeLatencyMatrix.
+      await db.insert(nodes).values([
+        {
+          id: 'node_m_dual',
+          name: 'SG-Dual',
+          host: 'sg-dual.example.com',
+          port: 443,
+          endpointKey: 'sg-dual.example.com:443',
+          identityKey: 'sg-dual.example.com:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: JSON.stringify(['sg', 'dual']),
+          groupName: 'SG',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          detectedIpProtocol: 'dual_stack',
+          ipProtocolSource: 'dns_dual_stack',
+          dnsResolvedIpv4Json: JSON.stringify(['203.0.113.10']),
+          dnsResolvedIpv6Json: JSON.stringify(['2001:db8::10']),
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+        {
+          id: 'node_m_gfw',
+          name: 'JP-V6-01',
+          host: '2001:db8::99',
+          port: 443,
+          endpointKey: '[2001:db8::99]:443',
+          identityKey: '[2001:db8::99]:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: JSON.stringify(['jp']),
+          groupName: 'JP',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          detectedIpProtocol: 'ipv6',
+          ipProtocolSource: 'literal',
+          dnsResolvedIpv6Json: JSON.stringify(['2001:db8::99']),
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+        {
+          id: 'node_m_unchecked',
+          name: 'US-New',
+          host: '203.0.113.55',
+          port: 443,
+          endpointKey: '203.0.113.55:443',
+          identityKey: '203.0.113.55:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'literal',
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+      ]);
+      await db.insert(nodes).values([
+        {
+          id: 'node_m_disabled',
+          name: 'Disabled-Node',
+          host: '203.0.113.56',
+          port: 443,
+          endpointKey: '203.0.113.56:443',
+          identityKey: '203.0.113.56:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 0,
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'literal',
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+        {
+          id: 'node_m_removed',
+          name: 'Removed-Node',
+          host: '203.0.113.57',
+          port: 443,
+          endpointKey: '203.0.113.57:443',
+          identityKey: '203.0.113.57:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          sourceType: 'subscription',
+          sourceStatus: 'removed_from_source',
+          enabled: 1,
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'literal',
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+      ]);
+
+      await db.insert(nodeCurrentStates).values([
+        {
+          nodeId: 'node_m_dual',
+          status: 'partial_degraded',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: 'IPv4 端口被墙，IPv6 连通正常',
+          lastBatchId: 'batch_m_1',
+          lastCheckedAt: nowMs,
+          ruleVersion: 'v2.0',
+          explanationText: '双栈单侧被墙',
+          evidenceSummaryJson: JSON.stringify({
+            ruleVersion: 'v2.0',
+            discardedControlGroups: [
+              {
+                key: 'p1:cn_cm',
+                providerAccountId: 'p1',
+                probeGroup: 'cn_cm',
+                discardedObservations: 2,
+              },
+            ],
+            groups: {
+              cn_ct: {
+                total: 2,
+                success: 1,
+                failed: 1,
+                successRatePct: 50,
+                avgRttMs: 64,
+                minRttMs: 64,
+                maxRttMs: 64,
+                state: 'group_ok',
+                failedProviderAccountIds: [],
+                controlConfirmedHealthy: true,
+                byIpVersion: {
+                  v4: { total: 1, success: 0, avgRttMs: null, state: 'group_failed' },
+                  v6: { total: 1, success: 1, avgRttMs: 64, state: 'group_ok' },
+                },
+              },
+              cn_cu: {
+                total: 2,
+                success: 0,
+                failed: 2,
+                successRatePct: 0,
+                avgRttMs: null,
+                minRttMs: null,
+                maxRttMs: null,
+                state: 'group_failed',
+                failedProviderAccountIds: ['p1'],
+                // Unverified control check (e.g. enableControlCheckOnFailure=false or control incomplete):
+                // surviving failed groups MUST map to 'fail', NEVER 'probe_error'!
+                controlConfirmedHealthy: false,
+              },
+              overseas: {
+                total: 2,
+                success: 2,
+                failed: 0,
+                successRatePct: 100,
+                avgRttMs: 15,
+                minRttMs: 14,
+                maxRttMs: 16,
+                state: 'group_ok',
+                failedProviderAccountIds: [],
+                controlConfirmedHealthy: null,
+              },
+            },
+          }),
+        },
+        {
+          nodeId: 'node_m_gfw',
+          status: 'gfw_blocked',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口',
+          lastBatchId: 'batch_m_1',
+          lastCheckedAt: nowMs,
+          ruleVersion: 'v2.0',
+          explanationText: '海外正常但大陆三网失败',
+          evidenceSummaryJson: JSON.stringify({
+            ruleVersion: 'v2.0',
+            groups: {
+              cn_ct: {
+                total: 1,
+                success: 0,
+                failed: 1,
+                successRatePct: 0,
+                avgRttMs: null,
+                minRttMs: null,
+                maxRttMs: null,
+                state: 'group_failed',
+                failedProviderAccountIds: ['p1'],
+                controlConfirmedHealthy: true,
+              },
+              overseas: {
+                total: 1,
+                success: 1,
+                failed: 0,
+                successRatePct: 100,
+                avgRttMs: 18,
+                minRttMs: 18,
+                maxRttMs: 18,
+                state: 'group_ok',
+                failedProviderAccountIds: [],
+                controlConfirmedHealthy: null,
+              },
+            },
+          }),
+        },
+      ]);
+
+      // Dashboard summary returns nodeLatencyMatrix with ONLY enabled active nodes, degraded dual-stack cell, and abnormalNodes scope/hint
+      const dashRes = await apiJson<{
+        abnormalNodes: Array<{
+          nodeId: string;
+          gfwBlockScope: string;
+          remediationHint: string | null;
+        }>;
+        nodeLatencyMatrix: Array<{
+          nodeId: string;
+          status: string;
+          ipProtocol: string;
+          gfwBlockScope: string;
+          remediationHint: string | null;
+          cnCt: {
+            state: string;
+            avgRttMs: number | null;
+            byIpVersion?: {
+              v4?: { state: string; avgRttMs: number | null };
+              v6?: { state: string; avgRttMs: number | null };
+            };
+          };
+          cnCu: { state: string };
+          cnCm: { state: string };
+          overseas: { state: string; avgRttMs: number | null };
+        }>;
+        quotaEstimate: {
+          diagnostics: { dualStackNodeRatio: number };
+        };
+      }>('/api/v1/dashboard/summary', { cookie });
+
+      expect(dashRes.res.status).toBe(200);
+      const matrix = dashRes.json.data?.nodeLatencyMatrix ?? [];
+      expect(matrix.map((m) => m.nodeId).sort()).toEqual([
+        'node_m_dual',
+        'node_m_gfw',
+        'node_m_unchecked',
+      ]);
+
+      const dualRow = matrix.find((m) => m.nodeId === 'node_m_dual');
+      // Review Focus #5: dual-stack v4 fail + v6 ok MUST be 'degraded', NEVER 'ok'
+      expect(dualRow?.cnCt.state).toBe('degraded');
+      expect(dualRow?.cnCt.byIpVersion).toEqual({
+        v4: { state: 'fail', avgRttMs: null },
+        v6: { state: 'ok', avgRttMs: 64 },
+      });
+      // Fix Round 1 #1: surviving group_failed with controlConfirmedHealthy=false maps to 'fail'
+      expect(dualRow?.cnCu.state).toBe('fail');
+      // Fix Round 1 #1: group discarded due to failed control check maps to 'probe_error'
+      expect(dualRow?.cnCm.state).toBe('probe_error');
+      expect(dualRow?.overseas.state).toBe('ok');
+      expect(dualRow?.overseas.avgRttMs).toBe(15);
+
+      const gfwRow = matrix.find((m) => m.nodeId === 'node_m_gfw');
+      expect(gfwRow?.status).toBe('gfw_blocked');
+      expect(gfwRow?.gfwBlockScope).toBe('port_blocked');
+      expect(gfwRow?.remediationHint).toContain('切换服务端口');
+      expect(gfwRow?.cnCt.state).toBe('fail');
+      expect(gfwRow?.cnCu.state).toBe('untested');
+
+      const uncheckedRow = matrix.find((m) => m.nodeId === 'node_m_unchecked');
+      expect(uncheckedRow?.status).toBe('unchecked');
+      expect(uncheckedRow?.cnCt.state).toBe('untested');
+
+      const abGfw = dashRes.json.data?.abnormalNodes.find((a) => a.nodeId === 'node_m_gfw');
+      expect(abGfw?.gfwBlockScope).toBe('port_blocked');
+      expect(abGfw?.remediationHint).toContain('切换服务端口');
+      // 1 of 3 active enabled nodes is dual_stack -> dualStackNodeRatio ≈ 0.3333
+      expect(dashRes.json.data?.quotaEstimate.diagnostics.dualStackNodeRatio).toBeCloseTo(1 / 3, 3);
+
+      // 2. GET /api/v1/nodes/:id returns aux:${endpointKey}|% observations alongside normal observations
+      await db.insert(probeObservations).values([
+        {
+          id: 'obs_norm_1',
+          batchId: 'batch_m_1',
+          taskId: 'task_norm_1',
+          targetKey: '[2001:db8::99]:443',
+          providerAccountId: 'p1',
+          providerType: 'self_hosted',
+          checkType: 'tcping',
+          probeCode: 'sh_ct',
+          probeGroup: 'cn_ct',
+          ipVersion: 6,
+          success: 0,
+          errorClass: 'timeout',
+          observedAt: nowMs - 1000,
+        },
+        {
+          id: 'obs_aux_1',
+          batchId: 'batch_m_1',
+          taskId: 'task_aux_1',
+          targetKey: 'aux:[2001:db8::99]:443|p:80|v6',
+          providerAccountId: 'p1',
+          providerType: 'self_hosted',
+          checkType: 'tcping',
+          probeCode: 'sh_ct',
+          probeGroup: 'cn_ct',
+          ipVersion: 6,
+          success: 1,
+          rttAvgMs: 42,
+          errorClass: 'none',
+          observedAt: nowMs,
+        },
+      ]);
+
+      const detailRes = await apiJson<{
+        detectedIpProtocol: string;
+        ipProtocolSource: string;
+        currentState: { gfwBlockScope: string; remediationHint: string | null } | null;
+        latestObservations: Array<{ id: string; targetKey: string }>;
+        auxObservations: Array<{ id: string; targetKey: string }>;
+      }>('/api/v1/nodes/node_m_gfw', { cookie });
+      expect(detailRes.res.status).toBe(200);
+      expect(detailRes.json.data?.detectedIpProtocol).toBe('ipv6');
+      expect(detailRes.json.data?.ipProtocolSource).toBe('literal');
+      expect(detailRes.json.data?.currentState?.gfwBlockScope).toBe('port_blocked');
+      expect(detailRes.json.data?.latestObservations.map((o) => o.id)).toContain('obs_aux_1');
+      expect(detailRes.json.data?.auxObservations.map((o) => o.id)).toEqual(['obs_aux_1']);
+
+      // 3. PATCH /api/v1/nodes/:id updates ipVersionOverride & auxDiagnosticPorts and stores them in manual_override_json
+      const patchRes = await apiJson<{
+        ipVersionOverride: string;
+        detectedIpProtocol: string;
+        ipProtocolSource: string;
+        auxDiagnosticPorts: number[];
+        manualOverrides: string[];
+      }>('/api/v1/nodes/node_m_dual', {
+        method: 'PATCH',
+        cookie,
+        body: {
+          ipVersionOverride: 'ipv6',
+          auxDiagnosticPorts: [80, 22],
+        },
+      });
+      expect(patchRes.res.status).toBe(200);
+      expect(patchRes.json.data?.ipVersionOverride).toBe('ipv6');
+      expect(patchRes.json.data?.detectedIpProtocol).toBe('ipv6');
+      expect(patchRes.json.data?.ipProtocolSource).toBe('manual_override');
+      expect(patchRes.json.data?.auxDiagnosticPorts).toEqual([80, 22]);
+      expect(patchRes.json.data?.manualOverrides).toContain('ipVersionOverride');
+      expect(patchRes.json.data?.manualOverrides).toContain('auxDiagnosticPorts');
+
+      // 4. POST /api/v1/nodes/:id/refresh-dns & POST /api/v1/nodes/refresh-dns-batch
+      const origFetch = globalThis.fetch;
+      let dohFetchCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        dohFetchCount += 1;
+        const url = new URL(String(input));
+        const type = url.searchParams.get('type');
+        if (type === 'A') {
+          return new Response(
+            JSON.stringify({ Status: 0, Answer: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/dns-json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [{ name: url.searchParams.get('name'), type: 28, TTL: 600, data: '2001:db8::cafe' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/dns-json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        // Literal IPv6 refresh uses 0 DoH fetches
+        const litRefresh = await apiJson<{
+          detectedIpProtocol: string;
+          subrequestsUsed: number;
+        }>('/api/v1/nodes/node_m_gfw/refresh-dns', { method: 'POST', cookie });
+        expect(litRefresh.res.status).toBe(200);
+        expect(litRefresh.json.data?.detectedIpProtocol).toBe('ipv6');
+        expect(litRefresh.json.data?.subrequestsUsed).toBe(0);
+        expect(dohFetchCount).toBe(0);
+
+        // Domain node refresh queries DoH A + AAAA and updates D1
+        const createDomain = await apiJson<{ id: string; detectedIpProtocol: string }>('/api/v1/nodes', {
+          method: 'POST',
+          cookie,
+          body: {
+            name: 'Pure-AAAA-Node',
+            host: 'aaaa-only.example.com',
+            port: 443,
+            auxDiagnosticPorts: [80],
+          },
+        });
+        expect(createDomain.res.status).toBe(201);
+        expect(createDomain.json.data?.detectedIpProtocol).toBe('unknown');
+        const domainNodeId = createDomain.json.data!.id;
+
+        const domainRefresh = await apiJson<{
+          detectedIpProtocol: string;
+          ipProtocolSource: string;
+          dnsResolvedIpv6: string[];
+          subrequestsUsed: number;
+        }>(`/api/v1/nodes/${domainNodeId}/refresh-dns`, { method: 'POST', cookie });
+        expect(domainRefresh.res.status).toBe(200);
+        expect(domainRefresh.json.data?.detectedIpProtocol).toBe('ipv6');
+        expect(domainRefresh.json.data?.ipProtocolSource).toBe('dns_aaaa_only');
+        expect(domainRefresh.json.data?.dnsResolvedIpv6).toEqual(['2001:db8::cafe']);
+        expect(domainRefresh.json.data?.subrequestsUsed).toBe(2);
+
+        // Batch DNS refresh endpoint refreshes selected nodes
+        const batchRefresh = await apiJson<{
+          refreshedCount: number;
+          queuedCount: number;
+          totalTargets: number;
+        }>('/api/v1/nodes/refresh-dns-batch', {
+          method: 'POST',
+          cookie,
+          body: { nodeIds: [domainNodeId, 'node_m_gfw'] },
+        });
+        expect(batchRefresh.res.status).toBe(200);
+        expect(batchRefresh.json.data?.totalTargets).toBe(2);
+        expect(batchRefresh.json.data?.refreshedCount).toBe(2);
+        expect(batchRefresh.json.data?.queuedCount).toBe(0);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('Final Fix Wave (#3): refresh-dns-batch preserves valid cached IPs/protocol on transient DoH failure, tracks failedCount/failedHostCount separately, and enqueueDnsRefreshChunks uses sendBatch in <=100 chunks', async () => {
+      await resetDb();
+      const login = await loginAsAdmin();
+      const cookie = login.cookiePair;
+      const db = createDb(env.DB);
+      const t0 = Date.now() - 120_000;
+
+      // Seed 3 nodes: (1) cached dual-stack domain that hits transient DoH 503, (2) ok domain, (3) literal IPv4
+      await db.insert(nodes).values([
+        {
+          id: 'n_dns_fail_cached',
+          name: 'Cached-Dual-Transient-Fail',
+          host: 'flaky-doh.example.com',
+          port: 443,
+          endpointKey: 'flaky-doh.example.com:443',
+          identityKey: 'flaky-doh.example.com:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: '[]',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          ipVersionOverride: 'auto',
+          detectedIpProtocol: 'dual_stack',
+          ipProtocolSource: 'dns_dual',
+          dnsResolvedIpv4Json: JSON.stringify(['203.0.113.10']),
+          dnsResolvedIpv6Json: JSON.stringify(['2606:4700::10']),
+          dnsCheckedAt: t0,
+          dnsTtlExpiresAt: t0 + 60_000,
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'n_dns_ok_domain',
+          name: 'Healthy-DoH-Domain',
+          host: 'healthy-doh.example.com',
+          port: 443,
+          endpointKey: 'healthy-doh.example.com:443',
+          identityKey: 'healthy-doh.example.com:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: '[]',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          ipVersionOverride: 'auto',
+          detectedIpProtocol: 'unknown',
+          ipProtocolSource: 'unknown',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'n_dns_lit_v4',
+          name: 'Literal-V4',
+          host: '1.1.1.1',
+          port: 443,
+          endpointKey: '1.1.1.1:443',
+          identityKey: '1.1.1.1:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: '[]',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          ipVersionOverride: 'auto',
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'literal',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+      ]);
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        const name = (url.searchParams.get('name') ?? '').toLowerCase();
+        const type = url.searchParams.get('type');
+        if (name === 'flaky-doh.example.com') {
+          return new Response('Upstream DoH 503', { status: 503 });
+        }
+        if (name === 'healthy-doh.example.com' && type === 'A') {
+          return new Response(
+            JSON.stringify({
+              Status: 0,
+              Answer: [{ name, type: 1, TTL: 600, data: '203.0.113.20' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/dns-json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ Status: 0, Answer: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/dns-json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const beforeCall = Date.now();
+        const res = await apiJson<{
+          refreshedCount: number;
+          failedCount: number;
+          queuedCount: number;
+          totalTargets: number;
+          refreshedHostCount: number;
+          failedHostCount: number;
+          queuedHostCount: number;
+        }>('/api/v1/nodes/refresh-dns-batch', {
+          method: 'POST',
+          cookie,
+          body: { nodeIds: ['n_dns_fail_cached', 'n_dns_ok_domain', 'n_dns_lit_v4'] },
+        });
+
+        expect(res.res.status).toBe(200);
+        expect(res.json.data?.totalTargets).toBe(3);
+        expect(res.json.data?.refreshedCount).toBe(2); // literal IPv4 + healthy domain only
+        expect(res.json.data?.failedCount).toBe(1);
+        expect(res.json.data?.refreshedHostCount).toBe(1);
+        expect(res.json.data?.failedHostCount).toBe(1);
+        expect(res.json.data?.queuedCount).toBe(0);
+
+        // Failed node MUST retain last-known-good protocol & IPs while setting short retry TTL & warning
+        const cachedRow = await db
+          .select()
+          .from(nodes)
+          .where(eq(nodes.id, 'n_dns_fail_cached'))
+          .get();
+        expect(cachedRow?.detectedIpProtocol).toBe('dual_stack');
+        expect(cachedRow?.ipProtocolSource).toBe('dns_dual');
+        expect(JSON.parse(cachedRow?.dnsResolvedIpv4Json ?? '[]')).toEqual(['203.0.113.10']);
+        expect(JSON.parse(cachedRow?.dnsResolvedIpv6Json ?? '[]')).toEqual(['2606:4700::10']);
+        expect(cachedRow?.dnsConflictWarning).toContain('DoH 刷新失败');
+        expect(cachedRow?.dnsTtlExpiresAt).toBeGreaterThanOrEqual(beforeCall + 290_000);
+        expect(cachedRow?.dnsTtlExpiresAt).toBeLessThanOrEqual(Date.now() + 310_000);
+
+        // Healthy domain node updated properly
+        const okRow = await db
+          .select()
+          .from(nodes)
+          .where(eq(nodes.id, 'n_dns_ok_domain'))
+          .get();
+        expect(okRow?.detectedIpProtocol).toBe('ipv4');
+        expect(okRow?.ipProtocolSource).toBe('dns_a_only');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // Verify enqueueDnsRefreshChunks batches via queue.sendBatch in <=100 chunks (not per-chunk send!)
+      const batchSizes: number[] = [];
+      let sendCalls = 0;
+      const batchQueue = {
+        async send() {
+          sendCalls += 1;
+        },
+        async sendBatch(messages: Iterable<MessageSendRequest<unknown>>) {
+          batchSizes.push(Array.from(messages).length);
+        },
+      } as unknown as Queue;
+
+      // 1050 unique domain hosts -> 105 chunk messages -> 2 sendBatch calls (100 + 5), 0 send calls!
+      const manyTargets = Array.from({ length: 1050 }, (_, idx) => ({
+        id: `n_bulk_${idx}`,
+        host: `bulk-${idx}.example.com`,
+      }));
+      const sentCount = await enqueueDnsRefreshChunks(batchQueue, manyTargets, { force: true });
+      expect(sentCount).toBe(105);
+      expect(sendCalls).toBe(0);
+      expect(batchSizes).toEqual([100, 5]);
+
+      // Fallback to queue.send when sendBatch is unavailable
+      let fallbackSendCalls = 0;
+      const sendOnlyQueue = {
+        async send() {
+          fallbackSendCalls += 1;
+        },
+      } as unknown as Queue;
+      const fallbackSent = await enqueueDnsRefreshChunks(
+        sendOnlyQueue,
+        manyTargets.slice(0, 25),
+      );
+      expect(fallbackSent).toBe(3);
+      expect(fallbackSendCalls).toBe(3);
+    });
+
+    it('Final Fix Wave (#6): dashboard/summary, nodes/:id, and nodes/:id/history preserve Dual-Stack Row 6 endpoint_unreachable gfwBlockScope & remediationHint while masking healthy/indeterminate', async () => {
+      await resetDb();
+      const login = await loginAsAdmin();
+      const cookie = login.cookiePair;
+      const db = createDb(env.DB);
+      const t0 = Date.now() - 30_000;
+
+      await db.insert(checkPlans).values({
+        id: 'plan_f6_api',
+        name: 'Plan F6 API',
+        enabled: 1,
+        targetSelectorJson: '{"mode":"all"}',
+        cronExpr: '*/30 * * * *',
+        timezone: 'Asia/Shanghai',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping', 'icmp_ping']),
+        stagesConfigJson: '{}',
+        pollingConfigJson: '{}',
+        thresholdsJson: '{}',
+        createdAt: t0,
+        updatedAt: t0,
+      });
+
+      await db.insert(checkBatches).values({
+        id: 'b_f6_api',
+        planId: 'plan_f6_api',
+        triggerType: 'schedule',
+        mutateHysteresis: 1,
+        sendNotifications: 0,
+        scheduledForUtc: t0,
+        status: 'completed',
+        currentStage: 'done',
+        ruleVersion: 'v2.0',
+        snapshotJson: '{"nodes":[]}',
+        deadlineAt: t0 + 300_000,
+        startedAt: t0,
+        finishedAt: t0 + 5_000,
+      });
+
+      await db.insert(nodes).values([
+        {
+          id: 'n_f6_api_row6',
+          name: 'Dual-Row6-API',
+          host: 'row6-api.example.com',
+          port: 443,
+          endpointKey: 'row6-api.example.com:443',
+          identityKey: 'row6-api.example.com:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: '[]',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          detectedIpProtocol: 'dual_stack',
+          ipProtocolSource: 'dns_dual',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'n_f6_api_indet',
+          name: 'Indet-API',
+          host: 'indet-api.example.com',
+          port: 443,
+          endpointKey: 'indet-api.example.com:443',
+          identityKey: 'indet-api.example.com:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          tagsJson: '[]',
+          sourceType: 'manual',
+          sourceStatus: 'active',
+          enabled: 1,
+          detectedIpProtocol: 'ipv4',
+          ipProtocolSource: 'dns_a_only',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+      ]);
+
+      await db.insert(nodeCurrentStates).values([
+        {
+          nodeId: 'n_f6_api_row6',
+          status: 'endpoint_unreachable',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          sourcePlanId: 'plan_f6_api',
+          lastBatchId: 'b_f6_api',
+          lastCheckedAt: t0,
+          lastValidCheckAt: t0,
+          lastStatusChangedAt: t0,
+          ruleVersion: 'v2.0',
+          explanationText: 'IPv4：被墙（被墙 · 端口）；IPv6：端点连接失败',
+        },
+        {
+          nodeId: 'n_f6_api_indet',
+          status: 'check_error_indeterminate',
+          gfwBlockScope: 'ip_blocked',
+          remediationHint: 'IP 被墙：建议更换 IP。',
+          sourcePlanId: 'plan_f6_api',
+          lastBatchId: 'b_f6_api',
+          lastCheckedAt: t0,
+          lastValidCheckAt: t0,
+          lastStatusChangedAt: t0,
+          ruleVersion: 'v2.0',
+          explanationText: '无法判断',
+        },
+      ]);
+
+      await db.insert(nodePlanStates).values([
+        {
+          nodeId: 'n_f6_api_row6',
+          planId: 'plan_f6_api',
+          status: 'endpoint_unreachable',
+          rawCandidateStatus: 'endpoint_unreachable',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          consecutiveAbnormalRounds: 2,
+          consecutiveHealthyRounds: 0,
+          lastBatchId: 'b_f6_api',
+          lastCheckedAt: t0,
+          lastValidCheckAt: t0,
+          lastStatusChangedAt: t0,
+          ruleVersion: 'v2.0',
+          explanationText: 'IPv4：被墙（被墙 · 端口）；IPv6：端点连接失败',
+        },
+      ]);
+
+      await db.insert(nodeBatchSummaries).values([
+        {
+          id: 'nbs_f6_api_row6',
+          batchId: 'b_f6_api',
+          planId: 'plan_f6_api',
+          nodeId: 'n_f6_api_row6',
+          status: 'endpoint_unreachable',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+          ruleVersion: 'v2.0',
+          explanationText: 'IPv4：被墙（被墙 · 端口）；IPv6：端点连接失败',
+          createdAt: t0,
+        },
+        {
+          id: 'nbs_f6_api_indet',
+          batchId: 'b_f6_api',
+          planId: 'plan_f6_api',
+          nodeId: 'n_f6_api_indet',
+          status: 'check_error_indeterminate',
+          gfwBlockScope: 'ip_blocked',
+          remediationHint: 'IP 被墙：建议更换 IP。',
+          ruleVersion: 'v2.0',
+          explanationText: '无法判断',
+          createdAt: t0,
+        },
+      ]);
+
+      // 1. GET /api/v1/dashboard/summary
+      const dashRes = await apiJson<{
+        abnormalNodes: Array<{
+          nodeId: string;
+          status: string;
+          gfwBlockScope: string;
+          remediationHint: string | null;
+        }>;
+        nodeLatencyMatrix: Array<{
+          nodeId: string;
+          status: string;
+          gfwBlockScope: string;
+          remediationHint: string | null;
+        }>;
+      }>('/api/v1/dashboard/summary', { cookie });
+      expect(dashRes.res.status).toBe(200);
+
+      const abRow6 = dashRes.json.data?.abnormalNodes.find((n) => n.nodeId === 'n_f6_api_row6');
+      expect(abRow6?.status).toBe('endpoint_unreachable');
+      expect(abRow6?.gfwBlockScope).toBe('port_blocked');
+      expect(abRow6?.remediationHint).toBe('端口被墙：建议尝试切换服务端口。');
+
+      const matRow6 = dashRes.json.data?.nodeLatencyMatrix.find((n) => n.nodeId === 'n_f6_api_row6');
+      expect(matRow6?.status).toBe('endpoint_unreachable');
+      expect(matRow6?.gfwBlockScope).toBe('port_blocked');
+      expect(matRow6?.remediationHint).toBe('端口被墙：建议尝试切换服务端口。');
+
+      const matIndet = dashRes.json.data?.nodeLatencyMatrix.find((n) => n.nodeId === 'n_f6_api_indet');
+      expect(matIndet?.gfwBlockScope).toBe('none');
+      expect(matIndet?.remediationHint).toBeNull();
+
+      // 2. GET /api/v1/nodes/:id
+      const detailRow6 = await apiJson<{
+        currentState: { status: string; gfwBlockScope: string; remediationHint: string | null } | null;
+        planStates: Array<{ status: string; gfwBlockScope: string; remediationHint: string | null }>;
+      }>('/api/v1/nodes/n_f6_api_row6', { cookie });
+      expect(detailRow6.res.status).toBe(200);
+      expect(detailRow6.json.data?.currentState?.gfwBlockScope).toBe('port_blocked');
+      expect(detailRow6.json.data?.currentState?.remediationHint).toBe('端口被墙：建议尝试切换服务端口。');
+      expect(detailRow6.json.data?.planStates[0]?.gfwBlockScope).toBe('port_blocked');
+      expect(detailRow6.json.data?.planStates[0]?.remediationHint).toBe('端口被墙：建议尝试切换服务端口。');
+
+      const detailIndet = await apiJson<{
+        currentState: { status: string; gfwBlockScope: string; remediationHint: string | null } | null;
+      }>('/api/v1/nodes/n_f6_api_indet', { cookie });
+      expect(detailIndet.res.status).toBe(200);
+      expect(detailIndet.json.data?.currentState?.gfwBlockScope).toBe('none');
+      expect(detailIndet.json.data?.currentState?.remediationHint).toBeNull();
+
+      // 3. GET /api/v1/nodes/:id/history
+      const histRow6 = await apiJson<{
+        summaries: Array<{ status: string; gfwBlockScope: string; remediationHint: string | null }>;
+      }>('/api/v1/nodes/n_f6_api_row6/history', { cookie });
+      expect(histRow6.res.status).toBe(200);
+      expect(histRow6.json.data?.summaries[0]?.gfwBlockScope).toBe('port_blocked');
+      expect(histRow6.json.data?.summaries[0]?.remediationHint).toBe('端口被墙：建议尝试切换服务端口。');
+
+      const histIndet = await apiJson<{
+        summaries: Array<{ status: string; gfwBlockScope: string; remediationHint: string | null }>;
+      }>('/api/v1/nodes/n_f6_api_indet/history', { cookie });
+      expect(histIndet.res.status).toBe(200);
+      expect(histIndet.json.data?.summaries[0]?.gfwBlockScope).toBe('none');
+      expect(histIndet.json.data?.summaries[0]?.remediationHint).toBeNull();
+    });
   });
 });
+

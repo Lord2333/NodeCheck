@@ -1,4 +1,4 @@
-import type { NodeStatus } from '@nodecheck/shared';
+import type { IpVersionOverride, NodeStatus } from '@nodecheck/shared';
 import {
   Edit2,
   Eye,
@@ -38,12 +38,39 @@ import {
   formatDateTime,
   formatRelativeTime,
   getNodeStatusMeta,
+  IP_PROTOCOL_META,
   NODE_STATUS_META,
   NODE_STATUS_ORDER,
 } from '../lib/utils';
 
 export interface NodesPageProps {
   initialStatusFilter?: string;
+}
+
+function parseAuxPortsInput(raw: string): { ports: number[]; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ports: [], error: null };
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const token of trimmed.split(/[,，\s]+/)) {
+    const clean = token.trim();
+    if (!clean) continue;
+    if (!/^\d{1,5}$/.test(clean)) {
+      return { ports: [], error: `辅助诊断端口「${clean}」无效，应为 1–65535 整数。` };
+    }
+    const port = Number.parseInt(clean, 10);
+    if (port < 1 || port > 65535) {
+      return { ports: [], error: `辅助诊断端口「${clean}」超出 1–65535 范围。` };
+    }
+    if (!seen.has(port)) {
+      seen.add(port);
+      out.push(port);
+    }
+  }
+  if (out.length > 5) {
+    return { ports: [], error: '单节点辅助诊断端口最多填写 5 个。' };
+  }
+  return { ports: out, error: null };
 }
 
 const DEFAULT_PROTOCOL_HINT_OPTIONS = [
@@ -93,6 +120,8 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
     protocolHint: 'vless',
     groupName: '',
     tagsText: '',
+    ipVersionOverride: 'auto' as IpVersionOverride,
+    auxPortsText: '',
     enabled: true,
   });
 
@@ -251,6 +280,47 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
     }
   };
 
+  const handleBatchRefreshDns = async () => {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+
+    setSaving(true);
+    setNotice(null);
+    try {
+      const res = await api.nodes.refreshDnsBatch({ nodeIds: ids });
+      setSelectedIds(new Set());
+      const failedCount = res.failedCount ?? 0;
+      const tone: 'success' | 'warning' | 'danger' =
+        failedCount > 0 && res.refreshedCount === 0 && res.queuedCount === 0
+          ? 'danger'
+          : failedCount > 0
+            ? 'warning'
+            : 'success';
+      const parts: string[] = [];
+      if (res.refreshedCount > 0 || failedCount === 0) {
+        parts.push(`已刷新 ${res.refreshedCount} 个节点的 DNS 解析记录`);
+      }
+      if (failedCount > 0) {
+        parts.push(`${failedCount} 个节点 DoH 查询失败（已保留上次有效解析缓存）`);
+      }
+      if (res.queuedCount > 0) {
+        parts.push(`另有 ${res.queuedCount} 个节点已入队后台刷新`);
+      }
+      setNotice({
+        tone,
+        text: `${parts.join('，')}。`,
+      });
+      await loadNodes();
+    } catch (err) {
+      setNotice({
+        tone: 'danger',
+        text: err instanceof ApiClientError ? err.message : '批量刷新 DNS 失败',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const openCreateNode = () => {
     setEditingNode(null);
     setNodeForm({
@@ -261,6 +331,8 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
       protocolHint: 'vless',
       groupName: '',
       tagsText: '',
+      ipVersionOverride: 'auto',
+      auxPortsText: '',
       enabled: true,
     });
     setNodeModalError(null);
@@ -277,6 +349,8 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
       protocolHint: node.protocolHint ?? '',
       groupName: node.groupName ?? '',
       tagsText: node.tags.join(', '),
+      ipVersionOverride: node.ipVersionOverride ?? 'auto',
+      auxPortsText: (node.auxDiagnosticPorts ?? []).join(', '),
       enabled: node.enabled,
     });
     setNodeModalError(null);
@@ -292,6 +366,11 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
     const trimmedName = nodeForm.name.trim();
     if (editingNode && !trimmedName) {
       setNodeModalError('请填写节点名称。');
+      return;
+    }
+    const parsedAux = parseAuxPortsInput(nodeForm.auxPortsText);
+    if (parsedAux.error) {
+      setNodeModalError(parsedAux.error);
       return;
     }
     setSaving(true);
@@ -337,6 +416,17 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
         if (tagsChanged) {
           patch.tags = tags;
         }
+        const prevIpOverride = editingNode.ipVersionOverride ?? 'auto';
+        if (nodeForm.ipVersionOverride !== prevIpOverride) {
+          patch.ipVersionOverride = nodeForm.ipVersionOverride;
+        }
+        const prevAuxPorts = editingNode.auxDiagnosticPorts ?? [];
+        const auxPortsChanged =
+          parsedAux.ports.length !== prevAuxPorts.length ||
+          parsedAux.ports.some((p, idx) => p !== prevAuxPorts[idx]);
+        if (auxPortsChanged) {
+          patch.auxDiagnosticPorts = parsedAux.ports;
+        }
         if (nodeForm.enabled !== editingNode.enabled) {
           patch.enabled = nodeForm.enabled;
         }
@@ -358,6 +448,10 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
           protocolHint: nodeForm.protocolHint.trim() || null,
           groupName: nodeForm.groupName.trim() || null,
           tags,
+          ...(nodeForm.ipVersionOverride !== 'auto'
+            ? { ipVersionOverride: nodeForm.ipVersionOverride }
+            : {}),
+          ...(parsedAux.ports.length > 0 ? { auxDiagnosticPorts: parsedAux.ports } : {}),
           enabled: nodeForm.enabled,
         });
         setNotice({ tone: 'success', text: '节点已添加。' });
@@ -632,6 +726,15 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
                       批量停用
                     </Button>
                     <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={saving}
+                      onClick={() => void handleBatchRefreshDns()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      刷新 DNS
+                    </Button>
+                    <Button
                       variant="danger"
                       size="xs"
                       disabled={saving}
@@ -736,9 +839,16 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
                             </td>
                             <td className="px-3 py-2.5 align-top">
                               <div className="flex flex-col items-start gap-1">
-                                <Badge tone="neutral">
-                                  {node.protocolHint ?? node.transportFamily}
-                                </Badge>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <Badge tone="neutral">
+                                    {node.protocolHint ?? node.transportFamily}
+                                  </Badge>
+                                  {node.detectedIpProtocol ? (
+                                    <Badge tone={IP_PROTOCOL_META[node.detectedIpProtocol].tone}>
+                                      {IP_PROTOCOL_META[node.detectedIpProtocol].shortLabel}
+                                    </Badge>
+                                  ) : null}
+                                </div>
                                 {node.probeCapability === 'udp_unsupported' ? (
                                   <Badge tone="violet">暂不支持</Badge>
                                 ) : null}
@@ -1049,6 +1159,46 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
                 id="node-tags"
                 value={nodeForm.tagsText}
                 onChange={(e) => setNodeForm((f) => ({ ...f, tagsText: e.target.value }))}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label
+                htmlFor="node-ip-override"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                IP 协议覆盖
+              </label>
+              <Select
+                id="node-ip-override"
+                value={nodeForm.ipVersionOverride}
+                onChange={(e) =>
+                  setNodeForm((f) => ({
+                    ...f,
+                    ipVersionOverride: e.target.value as IpVersionOverride,
+                  }))
+                }
+              >
+                <option value="auto">自动识别（auto）</option>
+                <option value="ipv4">强制 IPv4</option>
+                <option value="ipv6">强制 IPv6</option>
+                <option value="dual">强制双栈（dual）</option>
+              </Select>
+            </div>
+            <div>
+              <label
+                htmlFor="node-aux-ports"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                辅助诊断端口（可选，最多 5 个）
+              </label>
+              <Input
+                id="node-aux-ports"
+                value={nodeForm.auxPortsText}
+                onChange={(e) => setNodeForm((f) => ({ ...f, auxPortsText: e.target.value }))}
+                placeholder="例如：22, 80, 443"
+                className="font-mono-code"
               />
             </div>
           </div>

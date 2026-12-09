@@ -2,6 +2,7 @@ import { desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { subscriptions } from '../../db/schema';
+import { enqueueDnsRefreshChunks } from '../../queue/handlers';
 import { decryptSecret, encryptSecret } from '../../security/crypto';
 import { assertSafePublicUrl } from '../../security/ssrf';
 import { syncSubscription } from '../../subscriptions/sync';
@@ -209,6 +210,9 @@ export function createSubscriptionsRoutes(): Hono<ApiAppEnv> {
     }
 
     const result = await syncSubscription(db, c.env, id);
+    if (c.env.CHECK_QUEUE && result.addedDomainTargets.length > 0) {
+      await enqueueDnsRefreshChunks(c.env.CHECK_QUEUE, result.addedDomainTargets);
+    }
 
     await recordAuditLog(db, {
       action: 'subscription.synced',
