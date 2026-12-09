@@ -397,3 +397,479 @@ def send_feishu_card(
             webhook_url=resolved_url,
             secret=resolved_secret,
         )
+
+
+ERROR_OR_LIMIT_REASONS: set[str] = {
+    "ERROR",
+    "MAX_INVOCATIONS",
+    "MAX_FORCED_INVOCATIONS",
+    "MAX_TOKEN_BUDGET_EXCEEDED",
+}
+
+SUBSTANTIVE_TOOLS: set[str] = {
+    "run_command",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "invoke_subagent",
+    "swarm",
+    "send_message",
+}
+
+
+def _matches_dispatched_subagent(
+    state: dict[str, Any],
+    conv_id: str,
+    last_user_input: str,
+    now_ts: float,
+) -> bool:
+    norm_input = normalize_text(last_user_input)
+    if not norm_input:
+        return False
+    input_hash = hashlib.sha256(norm_input.encode("utf-8")).hexdigest()
+    for item in state.get("dispatched_subagents", []):
+        if not isinstance(item, dict):
+            continue
+        created_at = float(item.get("created_at") or 0.0)
+        if (now_ts - created_at) > SUBAGENT_TTL_SECONDS:
+            continue
+        parent_id = str(item.get("parent_conversation_id") or "").strip()
+        if conv_id and parent_id and conv_id == parent_id:
+            continue
+        if item.get("prompt_hash") == input_hash:
+            return True
+        prefix = str(item.get("prompt_prefix") or "")
+        if len(prefix) >= 40 and prefix in norm_input:
+            return True
+        require_all = item.get("require_all")
+        if (
+            isinstance(require_all, list)
+            and require_all
+            and all(isinstance(part, str) and part and part in norm_input for part in require_all)
+        ):
+            return True
+    return False
+
+
+def _record_subagent_prompt(
+    state: dict[str, Any],
+    parent_conv_id: str,
+    prompt_text: str,
+    role: str,
+    now_ts: float,
+    require_all: list[str] | None = None,
+) -> None:
+    norm = normalize_text(prompt_text)
+    cleaned_parts = [normalize_text(p) for p in (require_all or []) if normalize_text(p)]
+    if not norm and not cleaned_parts:
+        return
+    entries = state.setdefault("dispatched_subagents", [])
+    entry: dict[str, Any] = {
+        "prompt_hash": hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else "",
+        "prompt_prefix": norm[:200],
+        "parent_conversation_id": parent_conv_id,
+        "role": role,
+        "created_at": now_ts,
+    }
+    if cleaned_parts:
+        entry["require_all"] = cleaned_parts
+    entries.append(entry)
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    effective_now = time.time() if now_ts is None else now_ts
+    conv_id = str(payload.get("conversationId") or "").strip()
+    invocation_num = payload.get("invocationNum")
+    last_input = str(payload.get("lastUserInput") or "")
+    cwd = str(payload.get("cwd") or "")
+    raw_ws = payload.get("workspacePaths")
+    workspace_paths = raw_ws if isinstance(raw_ws, list) else None
+
+    ws_root = resolve_workspace_root(cwd=cwd, workspace_paths=workspace_paths)
+    state_path = get_state_path(ws_root)
+
+    def mutate(state: dict[str, Any]) -> None:
+        convs = state.setdefault("conversations", {})
+        key = conv_id or "__default__"
+        conv = convs.setdefault(key, {})
+        if _matches_dispatched_subagent(state, conv_id, last_input, effective_now):
+            conv["is_subagent"] = True
+        if invocation_num == 0 or "turn_started_at" not in conv:
+            conv["turn_started_at"] = effective_now
+            conv["task_started_at"] = effective_now
+            conv["tool_count"] = 0
+            conv["subagent_dispatched"] = False
+            conv["turn_notified"] = False
+            conv["consumed_by_stop"] = False
+            conv["sent_task_keys"] = []
+            conv["is_subagent"] = bool(conv.get("is_subagent", False))
+        conv["updated_at"] = effective_now
+
+    locked_state_update(state_path, mutate, now_ts=effective_now)
+    return {"injectSteps": [], "terminationBehavior": ""}
+
+
+def handle_post_tool(
+    payload: dict[str, Any],
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    effective_now = time.time() if now_ts is None else now_ts
+    conv_id = str(payload.get("conversationId") or "").strip()
+    cwd = str(payload.get("cwd") or "")
+    raw_ws = payload.get("workspacePaths")
+    workspace_paths = raw_ws if isinstance(raw_ws, list) else None
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or "").strip()
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+    ws_root = resolve_workspace_root(cwd=cwd, workspace_paths=workspace_paths)
+    state_path = get_state_path(ws_root)
+
+    def mutate(state: dict[str, Any]) -> None:
+        convs = state.setdefault("conversations", {})
+        key = conv_id or "__default__"
+        conv = convs.setdefault(key, {})
+        if tool_name in SUBSTANTIVE_TOOLS:
+            conv["tool_count"] = int(conv.get("tool_count") or 0) + 1
+
+        if tool_name == "invoke_subagent":
+            conv["subagent_dispatched"] = True
+            subagents = args.get("Subagents")
+            if isinstance(subagents, list):
+                for item in subagents:
+                    if isinstance(item, dict):
+                        _record_subagent_prompt(
+                            state,
+                            parent_conv_id=conv_id,
+                            prompt_text=str(item.get("Prompt") or ""),
+                            role=str(item.get("Role") or ""),
+                            now_ts=effective_now,
+                        )
+        elif tool_name == "swarm" and str(args.get("action") or "").strip().lower() == "add":
+            conv["subagent_dispatched"] = True
+            brief = str(args.get("brief") or "")
+            role = str(args.get("name") or "swarm-worker")
+            tasks = args.get("tasks")
+            _record_subagent_prompt(
+                state,
+                parent_conv_id=conv_id,
+                prompt_text=brief,
+                role=role,
+                now_ts=effective_now,
+            )
+            if isinstance(tasks, list):
+                for task_item in tasks:
+                    if isinstance(task_item, str) and task_item.strip():
+                        _record_subagent_prompt(
+                            state,
+                            parent_conv_id=conv_id,
+                            prompt_text=f"{brief} {task_item}",
+                            role=role,
+                            now_ts=effective_now,
+                            require_all=[brief, task_item] if brief.strip() else [task_item],
+                        )
+        elif tool_name == "send_message":
+            recipient = str(args.get("Recipient") or "").strip()
+            if recipient and recipient != conv_id:
+                rec_conv = convs.setdefault(recipient, {})
+                rec_conv["is_subagent"] = True
+                rec_conv["updated_at"] = effective_now
+
+        conv["updated_at"] = effective_now
+
+    locked_state_update(state_path, mutate, now_ts=effective_now)
+    return {}
+
+
+def _select_active_parent_conv_id(
+    convs: dict[str, Any],
+    explicit_conv_id: str,
+    now_ts: float,
+) -> str | None:
+    if explicit_conv_id:
+        return explicit_conv_id
+    best_id: str | None = None
+    best_updated = -1.0
+    for cid, entry in convs.items():
+        if not isinstance(entry, dict) or entry.get("is_subagent"):
+            continue
+        updated_at = float(entry.get("updated_at") or entry.get("turn_started_at") or 0.0)
+        if (now_ts - updated_at) <= DEDUP_TTL_SECONDS and updated_at > best_updated:
+            best_updated = updated_at
+            best_id = cid
+    return best_id
+
+
+def handle_send(
+    args: argparse.Namespace,
+    sender: Callable[..., tuple[bool, str]] | None = None,
+    now_ts: float | None = None,
+) -> int:
+    effective_now = time.time() if now_ts is None else now_ts
+    ws_root = resolve_workspace_root(cwd=args.cwd)
+    state_path = get_state_path(ws_root)
+    explicit_conv_id = str(getattr(args, "conversation_id", "") or "").strip()
+    task_key = str(getattr(args, "task_key", "") or "").strip()
+    explicit_duration = parse_duration_arg(getattr(args, "duration", None))
+
+    def read_context(state: dict[str, Any]) -> tuple[bool, str | None, str]:
+        convs = state.setdefault("conversations", {})
+        target_id = _select_active_parent_conv_id(convs, explicit_conv_id, effective_now)
+        conv = convs.get(target_id, {}) if target_id else {}
+
+        if task_key and isinstance(conv.get("sent_task_keys"), list) and task_key in conv["sent_task_keys"]:
+            return True, target_id, explicit_duration or "未计时"
+
+        if explicit_duration:
+            return False, target_id, explicit_duration
+
+        started_at = conv.get("task_started_at") or conv.get("turn_started_at")
+        if isinstance(started_at, (int, float)):
+            return False, target_id, format_duration(max(0.0, effective_now - float(started_at)))
+        return False, target_id, "未计时（手动触发）"
+
+    already_sent, target_conv_id, duration_text = locked_state_update(
+        state_path,
+        read_context,
+        now_ts=effective_now,
+    )
+    if already_sent:
+        print(f"Feishu notification skipped (duplicate task-key: {task_key}).")
+        return 0
+
+    sender_fn = sender or send_feishu_card
+    ok, msg = sender_fn(
+        title=args.title,
+        status=args.status,
+        summary=args.summary,
+        duration_text=duration_text,
+        details=args.details,
+        cwd=args.cwd or str(ws_root),
+        project_name=ws_root.name or "NodeCheck",
+        timeout=args.timeout,
+        now_ts=effective_now,
+    )
+
+    if ok:
+        def record_sent(state: dict[str, Any]) -> None:
+            convs = state.setdefault("conversations", {})
+            key = target_conv_id or "__default__"
+            conv = convs.setdefault(key, {})
+            conv["last_sent_at"] = effective_now
+            conv["consumed_by_stop"] = False
+            conv["turn_notified"] = True
+            conv["task_started_at"] = effective_now
+            conv["updated_at"] = effective_now
+            if task_key:
+                keys = conv.setdefault("sent_task_keys", [])
+                if isinstance(keys, list) and task_key not in keys:
+                    keys.append(task_key)
+
+        locked_state_update(state_path, record_sent, now_ts=effective_now)
+        print("Feishu notification sent successfully.")
+        return 0
+
+    print(f"Failed to send Feishu notification: {msg}", file=sys.stderr)
+    return 1
+
+
+def handle_stop(
+    payload: dict[str, Any],
+    sender: Callable[..., tuple[bool, str]] | None = None,
+    now_ts: float | None = None,
+) -> dict[str, str]:
+    effective_now = time.time() if now_ts is None else now_ts
+    reason = str(payload.get("terminationReason") or "UNKNOWN")
+    if reason == "USER_CANCELED":
+        return {"decision": "stop"}
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    last_input = str(payload.get("lastUserInput") or "")
+    cwd = str(payload.get("cwd") or "")
+    err = str(payload.get("error") or "").strip()
+    fully_idle = payload.get("fullyIdle")
+    raw_ws = payload.get("workspacePaths")
+    workspace_paths = raw_ws if isinstance(raw_ws, list) else None
+
+    ws_root = resolve_workspace_root(cwd=cwd, workspace_paths=workspace_paths)
+    state_path = get_state_path(ws_root)
+
+    def decide_and_mark(state: dict[str, Any]) -> tuple[bool, str]:
+        convs = state.setdefault("conversations", {})
+        key = conv_id or "__default__"
+        conv = convs.setdefault(key, {})
+        conv["updated_at"] = effective_now
+
+        is_sub = bool(conv.get("is_subagent")) or _matches_dispatched_subagent(
+            state, conv_id, last_input, effective_now
+        )
+        if is_sub:
+            conv["is_subagent"] = True
+            return False, "0 秒"
+
+        if reason not in ERROR_OR_LIMIT_REASONS:
+            if fully_idle is False:
+                return False, "0 秒"
+
+            last_sent_at = float(conv.get("last_sent_at") or 0.0)
+            consumed = bool(conv.get("consumed_by_stop", True))
+            within_ttl = (effective_now - last_sent_at) < DEDUP_TTL_SECONDS
+            if conv.get("turn_notified") or (not consumed and within_ttl):
+                conv["consumed_by_stop"] = True
+                return False, "0 秒"
+
+            if int(conv.get("tool_count") or 0) == 0:
+                return False, "0 秒"
+
+        started_at = conv.get("task_started_at") or conv.get("turn_started_at")
+        dur = (
+            format_duration(max(0.0, effective_now - float(started_at)))
+            if isinstance(started_at, (int, float))
+            else "未计时"
+        )
+        return True, dur
+
+    should_send, duration_text = locked_state_update(
+        state_path, decide_and_mark, now_ts=effective_now
+    )
+    if not should_send:
+        return {"decision": "stop"}
+
+    clean_prompt = normalize_text(last_input)
+    short_prompt = _truncate_text(clean_prompt, 42) if clean_prompt else ""
+    if reason == "NO_TOOL_CALL":
+        status = "info"
+        title = short_prompt or "任务已结束"
+        summary = "任务执行已结束（Stop Hook 兜底推送）。"
+    elif reason == "ERROR":
+        status = "error"
+        title = f"任务执行出错：{short_prompt}" if short_prompt else "任务执行出错"
+        summary = "任务执行过程中发生异常中断。"
+    elif reason in ERROR_OR_LIMIT_REASONS:
+        status = "warning"
+        title = f"任务中止 ({reason})"
+        summary = f"任务因达到限制而中止：`{reason}`。"
+    else:
+        status = "info"
+        title = f"任务结束 ({reason})"
+        summary = f"任务结束状态：`{reason}`。"
+
+    detail_lines = [f"- **结束状态**：`{reason}`"]
+    if clean_prompt:
+        detail_lines.append(f"- **任务指令**：{_truncate_text(clean_prompt, 300)}")
+    if err:
+        detail_lines.append(f"- **错误信息**：`{_truncate_text(err, 400)}`")
+
+    sender_fn = sender or send_feishu_card
+    ok, msg = sender_fn(
+        title=title,
+        status=status,
+        summary=summary,
+        duration_text=duration_text,
+        details="\n".join(detail_lines),
+        cwd=cwd or str(ws_root),
+        project_name=ws_root.name or "NodeCheck",
+        timeout=6.0,
+        now_ts=effective_now,
+    )
+
+    if ok:
+        def mark_sent(state: dict[str, Any]) -> None:
+            convs = state.setdefault("conversations", {})
+            key = conv_id or "__default__"
+            conv = convs.setdefault(key, {})
+            conv["last_sent_at"] = effective_now
+            conv["consumed_by_stop"] = True
+            conv["turn_notified"] = True
+            conv["updated_at"] = effective_now
+
+        locked_state_update(state_path, mark_sent, now_ts=effective_now)
+    else:
+        print(f"[hook-stop] Feishu notify skipped/failed: {msg}", file=sys.stderr)
+
+    return {"decision": "stop"}
+
+
+def _read_stdin_json() -> dict[str, Any]:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _cmd_hook_pre_invocation(_args: argparse.Namespace) -> int:
+    fallback = {"injectSteps": [], "terminationBehavior": ""}
+    try:
+        out = handle_pre_invocation(_read_stdin_json())
+    except Exception as exc:
+        print(f"[hook-pre-invocation] ignored error: {exc}", file=sys.stderr)
+        out = fallback
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def _cmd_hook_post_tool(_args: argparse.Namespace) -> int:
+    try:
+        out = handle_post_tool(_read_stdin_json())
+    except Exception as exc:
+        print(f"[hook-post-tool] ignored error: {exc}", file=sys.stderr)
+        out = {}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def _cmd_hook_stop(_args: argparse.Namespace) -> int:
+    try:
+        out = handle_stop(_read_stdin_json())
+    except Exception as exc:
+        print(f"[hook-stop] ignored error: {exc}", file=sys.stderr)
+        out = {"decision": "stop"}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="NodeCheck Feishu Task Notifier")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_send = subparsers.add_parser("send", help="Send a rich AI-summarized Feishu card")
+    p_send.add_argument("--title", required=True, help="Task name / card title")
+    p_send.add_argument(
+        "--status",
+        choices=["success", "info", "warning", "error"],
+        default="success",
+        help="Execution result status",
+    )
+    p_send.add_argument("--summary", required=True, help="Markdown summary of results")
+    p_send.add_argument("--details", default="", help="Optional details / subagent results / checks")
+    p_send.add_argument("--cwd", default="", help="Optional working directory")
+    p_send.add_argument("--conversation-id", default="", help="Optional conversation UUID")
+    p_send.add_argument("--duration", default="", help="Optional explicit duration (seconds or text)")
+    p_send.add_argument("--task-key", default="", help="Optional per-task deduplication key")
+    p_send.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    p_send.set_defaults(func=handle_send)
+
+    p_pre = subparsers.add_parser("hook-pre-invocation", help="PreInvocation hook handler")
+    p_pre.set_defaults(func=_cmd_hook_pre_invocation)
+
+    p_post = subparsers.add_parser("hook-post-tool", help="PostToolUse hook handler")
+    p_post.set_defaults(func=_cmd_hook_post_tool)
+
+    p_stop = subparsers.add_parser("hook-stop", help="Stop hook handler")
+    p_stop.set_defaults(func=_cmd_hook_stop)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
