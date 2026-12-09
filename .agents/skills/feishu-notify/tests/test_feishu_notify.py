@@ -541,5 +541,380 @@ class Task2LifecycleAndSubagentTests(unittest.TestCase):
                 self.assertIn(expected_key, out_json)
 
 
+class ReviewFixRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        (self.root / ".git").mkdir()
+        (self.root / ".agents").mkdir()
+        self.state_path = self.root / "state.json"
+        self._old_state = feishu_notify.os.environ.get("FEISHU_NOTIFY_STATE_FILE")
+        self._old_url = feishu_notify.os.environ.get("FEISHU_WEBHOOK_URL")
+        self._old_secret = feishu_notify.os.environ.get("FEISHU_SECRET")
+        feishu_notify.os.environ["FEISHU_NOTIFY_STATE_FILE"] = str(self.state_path)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self) -> None:
+        for key, old in (
+            ("FEISHU_NOTIFY_STATE_FILE", self._old_state),
+            ("FEISHU_WEBHOOK_URL", self._old_url),
+            ("FEISHU_SECRET", self._old_secret),
+        ):
+            if old is None:
+                feishu_notify.os.environ.pop(key, None)
+            else:
+                feishu_notify.os.environ[key] = old
+
+    def _common_hook(self, conv_id: str, prompt: str) -> dict:
+        return {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.root)],
+            "cwd": str(self.root),
+            "lastUserInput": prompt,
+        }
+
+    def test_subagent_send_message_to_parent_does_not_poison_parent_and_path_recipient_marked(self) -> None:
+        sent_calls: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            sent_calls.append(dict(kwargs))
+            return True, "ok"
+
+        t0 = 10000.0
+        parent_full = "v1/default/devbox/parent_uuid_123"
+        parent_short = "parent_uuid_123"
+        prompt_sub = "Inspect NodeCheck notification channels implementation thoroughly"
+
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook(parent_full, "Main task"), "invocationNum": 0},
+            now_ts=t0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook(parent_full, "Main task"),
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {"Subagents": [{"Role": "Reader", "Prompt": prompt_sub}]},
+                },
+            },
+            now_ts=t0 + 2.0,
+        )
+
+        # Subagent runs and sends message back to parent (both short and full IDs)
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("sub_1", prompt_sub), "invocationNum": 0},
+            now_ts=t0 + 5.0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("sub_1", prompt_sub),
+                "toolCall": {
+                    "name": "send_message",
+                    "args": {"Recipient": parent_short, "Message": "findings ready"},
+                },
+            },
+            now_ts=t0 + 10.0,
+        )
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("sub_1", prompt_sub),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 11.0,
+        )
+        self.assertEqual(len(sent_calls), 0)
+
+        # Also test parent resuming sub_2 via path-formatted Recipient
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook(parent_full, "Main task"),
+                "toolCall": {
+                    "name": "send_message",
+                    "args": {"Recipient": "v1/default/devbox/sub_2", "Message": "check more"},
+                },
+            },
+            now_ts=t0 + 15.0,
+        )
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("sub_2", "check more"), "invocationNum": 0},
+            now_ts=t0 + 16.0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("sub_2", "check more"),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            },
+            now_ts=t0 + 18.0,
+        )
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("sub_2", "check more"),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 20.0,
+        )
+        self.assertEqual(len(sent_calls), 0)
+
+        # Parent must still be recognized as active non-subagent parent with original timer!
+        args = feishu_notify.build_cli_parser().parse_args(
+            [
+                "send",
+                "--title",
+                "Parent summary",
+                "--status",
+                "success",
+                "--summary",
+                "Subagents done",
+                "--cwd",
+                str(self.root),
+            ]
+        )
+        rc = feishu_notify.handle_send(args, sender=fake_sender, now_ts=t0 + 30.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0]["duration_text"], "30 秒")
+
+    def test_turn2_stop_fallback_not_suppressed_by_turn1_send_within_ttl(self) -> None:
+        sent_calls: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            sent_calls.append(dict(kwargs))
+            return True, "ok"
+
+        t0 = 20000.0
+        # Turn 1: sends notification + Stop
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("parent_1", "Turn 1 task"), "invocationNum": 0},
+            now_ts=t0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("parent_1", "Turn 1 task"),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            },
+            now_ts=t0 + 5.0,
+        )
+        args = feishu_notify.build_cli_parser().parse_args(
+            [
+                "send",
+                "--title",
+                "Turn 1",
+                "--status",
+                "success",
+                "--summary",
+                "Turn 1 done",
+                "--cwd",
+                str(self.root),
+            ]
+        )
+        feishu_notify.handle_send(args, sender=fake_sender, now_ts=t0 + 20.0)
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("parent_1", "Turn 1 task"),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 21.0,
+        )
+        self.assertEqual(len(sent_calls), 1)
+
+        # Turn 2 within 600s TTL: runs substantive tool, forgets send -> Stop MUST fallback!
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("parent_1", "Turn 2 task"), "invocationNum": 0},
+            now_ts=t0 + 100.0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("parent_1", "Turn 2 task"),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm test"}},
+            },
+            now_ts=t0 + 110.0,
+        )
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("parent_1", "Turn 2 task"),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 130.0,
+        )
+        self.assertEqual(len(sent_calls), 2)
+        self.assertEqual(sent_calls[1]["duration_text"], "30 秒")
+
+    def test_parent_wakeup_after_fully_idle_false_preserves_timer_and_tools(self) -> None:
+        sent_calls: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            sent_calls.append(dict(kwargs))
+            return True, "ok"
+
+        t0 = 30000.0
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("parent_w", "Run Task 1 with subagents"), "invocationNum": 0},
+            now_ts=t0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("parent_w", "Run Task 1 with subagents"),
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {"Subagents": [{"Role": "Worker", "Prompt": "Do research on X"}]},
+                },
+            },
+            now_ts=t0 + 3.0,
+        )
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("parent_w", "Run Task 1 with subagents"),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": False,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 5.0,
+        )
+
+        # Woken up at t0+60s by subagent message (invocationNum resets to 0 in Antigravity!)
+        feishu_notify.handle_pre_invocation(
+            {
+                **self._common_hook(
+                    "parent_w",
+                    "<SYSTEM_MESSAGE>\n[Message] sender=sub_w content=done\n</SYSTEM_MESSAGE>",
+                ),
+                "invocationNum": 0,
+            },
+            now_ts=t0 + 60.0,
+        )
+
+        # Even if parent finishes without extra tool calls and misses send, Stop fallback fires with full 75s duration
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook(
+                    "parent_w",
+                    "<SYSTEM_MESSAGE>\n[Message] sender=sub_w content=done\n</SYSTEM_MESSAGE>",
+                ),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 75.0,
+        )
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0]["duration_text"], "1 分 15 秒")
+
+    def test_short_subagent_prompt_inside_system_message_is_suppressed(self) -> None:
+        sent_calls: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            sent_calls.append(dict(kwargs))
+            return True, "ok"
+
+        t0 = 40000.0
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("parent_short_id", "Main prompt"), "invocationNum": 0},
+            now_ts=t0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("parent_short_id", "Main prompt"),
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {"Subagents": [{"Role": "Checker", "Prompt": "Check logs"}]},
+                },
+            },
+            now_ts=t0 + 2.0,
+        )
+        wrapped = (
+            "<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-09T13:00:00Z sender=v1/default/ws/parent_short_id "
+            "priority=HIGH content=Check logs\n</SYSTEM_MESSAGE>"
+        )
+        feishu_notify.handle_pre_invocation(
+            {**self._common_hook("sub_short", wrapped), "invocationNum": 0},
+            now_ts=t0 + 4.0,
+        )
+        feishu_notify.handle_post_tool(
+            {
+                **self._common_hook("sub_short", wrapped),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            },
+            now_ts=t0 + 6.0,
+        )
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("sub_short", wrapped),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=t0 + 10.0,
+        )
+        self.assertEqual(len(sent_calls), 0)
+
+    def test_multi_workspace_paths_prefers_repo_root_matching_send(self) -> None:
+        outer = self.root / "outer"
+        repo = outer / "Lord2333" / "NodeCheck"
+        sub = repo / "apps" / "worker"
+        sub.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / ".agents").mkdir()
+
+        resolved_hook = feishu_notify.resolve_workspace_root(
+            cwd=str(outer),
+            workspace_paths=[str(outer), str(repo)],
+        )
+        resolved_send = feishu_notify.resolve_workspace_root(cwd=str(sub))
+        self.assertEqual(resolved_hook, repo.resolve())
+        self.assertEqual(resolved_send, repo.resolve())
+
+    def test_malformed_webhook_url_and_secret_scrubbed_in_card_and_hook_errors(self) -> None:
+        bad_url = "not-a-valid-url-with-secret-XYZ123"
+        sec = "sec_ABC999"
+        ok, msg = feishu_notify.send_feishu_card(
+            title="Test",
+            status="info",
+            summary="Summary",
+            duration_text="1 秒",
+            webhook_url=bad_url,
+            secret=sec,
+            now_ts=50000.0,
+        )
+        self.assertFalse(ok)
+        self.assertNotIn("XYZ123", msg)
+        self.assertNotIn(sec, msg)
+
+        # Verify Stop card scrubs webhook URL / secret from error & lastUserInput
+        captured: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            captured.append(dict(kwargs))
+            return True, "ok"
+
+        feishu_notify.os.environ["FEISHU_WEBHOOK_URL"] = (
+            "https://open.feishu.cn/open-apis/bot/v2/hook/secretHook999"
+        )
+        feishu_notify.os.environ["FEISHU_SECRET"] = sec
+        feishu_notify.handle_stop(
+            {
+                **self._common_hook("parent_leak", "Task using secretHook999"),
+                "terminationReason": "ERROR",
+                "error": f"Failed calling https://open.feishu.cn/open-apis/bot/v2/hook/secretHook999 with {sec}",
+                "fullyIdle": True,
+            },
+            sender=fake_sender,
+            now_ts=50010.0,
+        )
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("secretHook999", captured[0]["details"])
+        self.assertNotIn(sec, captured[0]["details"])
+        self.assertNotIn("secretHook999", captured[0]["title"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -82,21 +82,34 @@ def resolve_workspace_root(
     cwd: str | None = None,
     workspace_paths: list[str] | None = None,
 ) -> Path:
+    script_parents = Path(__file__).resolve().parents
+    script_repo: Path | None = None
+    if len(script_parents) >= 5:
+        repo_candidate = script_parents[4]
+        if (repo_candidate / ".git").exists() or (repo_candidate / ".agents").exists():
+            script_repo = repo_candidate.resolve()
+
     if workspace_paths:
-        for candidate in workspace_paths:
-            if isinstance(candidate, str) and candidate.strip():
-                return Path(candidate).expanduser().resolve()
+        candidates = [
+            Path(c).expanduser().resolve()
+            for c in workspace_paths
+            if isinstance(c, str) and c.strip()
+        ]
+        if candidates:
+            if script_repo and script_repo in candidates:
+                return script_repo
+            for cand in candidates:
+                if (cand / ".agents").exists() or (cand / ".git").exists():
+                    return cand
+            return candidates[0]
 
     start = Path(cwd).expanduser().resolve() if cwd and cwd.strip() else Path.cwd().resolve()
     for path in (start, *start.parents):
         if (path / ".git").exists() or (path / ".agents").exists():
             return path
 
-    script_parents = Path(__file__).resolve().parents
-    if len(script_parents) >= 5:
-        repo_candidate = script_parents[4]
-        if (repo_candidate / ".git").exists() or (repo_candidate / ".agents").exists():
-            return repo_candidate
+    if script_repo is not None:
+        return script_repo
 
     return start
 
@@ -352,27 +365,31 @@ def send_feishu_card(
         os.environ.get("FEISHU_SECRET", "") if secret is None else secret
     ).strip()
 
+    safe_title = scrub_secret_text(title, webhook_url=resolved_url, secret=resolved_secret)
+    safe_summary = scrub_secret_text(summary, webhook_url=resolved_url, secret=resolved_secret)
+    safe_details = scrub_secret_text(details, webhook_url=resolved_url, secret=resolved_secret)
+    safe_cwd = scrub_secret_text(cwd, webhook_url=resolved_url, secret=resolved_secret)
+
     payload = build_feishu_card_payload(
-        title=title,
+        title=safe_title,
         status=status,
-        summary=summary,
+        summary=safe_summary,
         duration_text=duration_text,
-        details=details,
-        cwd=cwd,
+        details=safe_details,
+        cwd=safe_cwd,
         project_name=project_name,
         secret=resolved_secret,
         now_ts=now_ts,
     )
 
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        resolved_url,
-        data=data,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-
     try:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            resolved_url,
+            data=data,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp_text = resp.read().decode("utf-8", errors="replace")
             resp_json = json.loads(resp_text)
@@ -417,6 +434,49 @@ SUBSTANTIVE_TOOLS: set[str] = {
 }
 
 
+def _id_variants(conv_id: str) -> set[str]:
+    cleaned = conv_id.strip()
+    if not cleaned:
+        return set()
+    variants = {cleaned}
+    if "/" in cleaned:
+        tail = cleaned.rsplit("/", 1)[-1].strip()
+        if tail:
+            variants.add(tail)
+    return variants
+
+
+def _is_known_parent(state: dict[str, Any], target_id: str) -> bool:
+    target_variants = _id_variants(target_id)
+    if not target_variants:
+        return False
+    for item in state.get("dispatched_subagents", []):
+        if isinstance(item, dict):
+            parent_id = str(item.get("parent_conversation_id") or "")
+            if target_variants & _id_variants(parent_id):
+                return True
+    for cid, entry in state.get("conversations", {}).items():
+        if isinstance(entry, dict) and entry.get("subagent_dispatched"):
+            if target_variants & _id_variants(str(cid)):
+                return True
+    return False
+
+
+def _is_conversation_subagent(
+    state: dict[str, Any],
+    conv_id: str,
+    last_user_input: str,
+    now_ts: float,
+) -> bool:
+    variants = _id_variants(conv_id)
+    convs = state.get("conversations", {})
+    for cid, entry in convs.items():
+        if isinstance(entry, dict) and entry.get("is_subagent"):
+            if variants & _id_variants(str(cid)):
+                return True
+    return _matches_dispatched_subagent(state, conv_id, last_user_input, now_ts)
+
+
 def _matches_dispatched_subagent(
     state: dict[str, Any],
     conv_id: str,
@@ -426,6 +486,7 @@ def _matches_dispatched_subagent(
     norm_input = normalize_text(last_user_input)
     if not norm_input:
         return False
+    conv_variants = _id_variants(conv_id)
     input_hash = hashlib.sha256(norm_input.encode("utf-8")).hexdigest()
     for item in state.get("dispatched_subagents", []):
         if not isinstance(item, dict):
@@ -434,13 +495,19 @@ def _matches_dispatched_subagent(
         if (now_ts - created_at) > SUBAGENT_TTL_SECONDS:
             continue
         parent_id = str(item.get("parent_conversation_id") or "").strip()
-        if conv_id and parent_id and conv_id == parent_id:
+        parent_variants = _id_variants(parent_id)
+        if conv_variants and parent_variants and (conv_variants & parent_variants):
             continue
         if item.get("prompt_hash") == input_hash:
             return True
         prefix = str(item.get("prompt_prefix") or "")
         if len(prefix) >= 40 and prefix in norm_input:
             return True
+        if prefix:
+            if parent_variants and any(pv in norm_input for pv in parent_variants) and prefix in norm_input:
+                return True
+            if "<SYSTEM_MESSAGE>" in last_user_input and f"content={prefix}" in norm_input:
+                return True
         require_all = item.get("require_all")
         if (
             isinstance(require_all, list)
@@ -495,17 +562,30 @@ def handle_pre_invocation(
         convs = state.setdefault("conversations", {})
         key = conv_id or "__default__"
         conv = convs.setdefault(key, {})
-        if _matches_dispatched_subagent(state, conv_id, last_input, effective_now):
+        if _is_conversation_subagent(state, conv_id, last_input, effective_now):
             conv["is_subagent"] = True
-        if invocation_num == 0 or "turn_started_at" not in conv:
+
+        is_wakeup = bool(conv.get("awaiting_wakeup")) and (
+            not last_input.strip()
+            or "<SYSTEM_MESSAGE>" in last_input
+            or hash_prompt(last_input) == conv.get("turn_input_hash")
+        )
+
+        if is_wakeup and invocation_num == 0:
+            conv["awaiting_wakeup"] = False
+        elif invocation_num == 0 or "turn_started_at" not in conv:
             conv["turn_started_at"] = effective_now
             conv["task_started_at"] = effective_now
             conv["tool_count"] = 0
             conv["subagent_dispatched"] = False
             conv["turn_notified"] = False
-            conv["consumed_by_stop"] = False
+            conv["consumed_by_stop"] = True
+            conv["last_sent_at"] = 0.0
             conv["sent_task_keys"] = []
+            conv["awaiting_wakeup"] = False
+            conv["turn_input_hash"] = hash_prompt(last_input)
             conv["is_subagent"] = bool(conv.get("is_subagent", False))
+
         conv["updated_at"] = effective_now
 
     locked_state_update(state_path, mutate, now_ts=effective_now)
@@ -518,6 +598,7 @@ def handle_post_tool(
 ) -> dict[str, Any]:
     effective_now = time.time() if now_ts is None else now_ts
     conv_id = str(payload.get("conversationId") or "").strip()
+    last_input = str(payload.get("lastUserInput") or "")
     cwd = str(payload.get("cwd") or "")
     raw_ws = payload.get("workspacePaths")
     workspace_paths = raw_ws if isinstance(raw_ws, list) else None
@@ -532,6 +613,8 @@ def handle_post_tool(
         convs = state.setdefault("conversations", {})
         key = conv_id or "__default__"
         conv = convs.setdefault(key, {})
+        if _is_conversation_subagent(state, conv_id, last_input, effective_now):
+            conv["is_subagent"] = True
         if tool_name in SUBSTANTIVE_TOOLS:
             conv["tool_count"] = int(conv.get("tool_count") or 0) + 1
 
@@ -573,10 +656,19 @@ def handle_post_tool(
                         )
         elif tool_name == "send_message":
             recipient = str(args.get("Recipient") or "").strip()
-            if recipient and recipient != conv_id:
-                rec_conv = convs.setdefault(recipient, {})
-                rec_conv["is_subagent"] = True
-                rec_conv["updated_at"] = effective_now
+            caller_is_sub = bool(conv.get("is_subagent"))
+            caller_variants = _id_variants(conv_id)
+            recipient_variants = _id_variants(recipient)
+            if (
+                not caller_is_sub
+                and recipient
+                and not (caller_variants & recipient_variants)
+                and not _is_known_parent(state, recipient)
+            ):
+                for rkey in recipient_variants:
+                    rec_conv = convs.setdefault(rkey, {})
+                    rec_conv["is_subagent"] = True
+                    rec_conv["updated_at"] = effective_now
 
         conv["updated_at"] = effective_now
 
@@ -627,7 +719,7 @@ def handle_send(
             return False, target_id, explicit_duration
 
         started_at = conv.get("task_started_at") or conv.get("turn_started_at")
-        if isinstance(started_at, (int, float)):
+        if isinstance(started_at, (int, float)) and not isinstance(started_at, bool):
             return False, target_id, format_duration(max(0.0, effective_now - float(started_at)))
         return False, target_id, "未计时（手动触发）"
 
@@ -703,17 +795,17 @@ def handle_stop(
         conv = convs.setdefault(key, {})
         conv["updated_at"] = effective_now
 
-        is_sub = bool(conv.get("is_subagent")) or _matches_dispatched_subagent(
-            state, conv_id, last_input, effective_now
-        )
+        is_sub = _is_conversation_subagent(state, conv_id, last_input, effective_now)
         if is_sub:
             conv["is_subagent"] = True
             return False, "0 秒"
 
         if reason not in ERROR_OR_LIMIT_REASONS:
             if fully_idle is False:
+                conv["awaiting_wakeup"] = True
                 return False, "0 秒"
 
+            conv["awaiting_wakeup"] = False
             last_sent_at = float(conv.get("last_sent_at") or 0.0)
             consumed = bool(conv.get("consumed_by_stop", True))
             within_ttl = (effective_now - last_sent_at) < DEDUP_TTL_SECONDS
@@ -723,11 +815,13 @@ def handle_stop(
 
             if int(conv.get("tool_count") or 0) == 0:
                 return False, "0 秒"
+        else:
+            conv["awaiting_wakeup"] = False
 
         started_at = conv.get("task_started_at") or conv.get("turn_started_at")
         dur = (
             format_duration(max(0.0, effective_now - float(started_at)))
-            if isinstance(started_at, (int, float))
+            if isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
             else "未计时"
         )
         return True, dur
@@ -738,7 +832,9 @@ def handle_stop(
     if not should_send:
         return {"decision": "stop"}
 
-    clean_prompt = normalize_text(last_input)
+    env_url = os.environ.get("FEISHU_WEBHOOK_URL", "")
+    env_secret = os.environ.get("FEISHU_SECRET", "")
+    clean_prompt = scrub_secret_text(normalize_text(last_input), webhook_url=env_url, secret=env_secret)
     short_prompt = _truncate_text(clean_prompt, 42) if clean_prompt else ""
     if reason == "NO_TOOL_CALL":
         status = "info"
@@ -761,11 +857,12 @@ def handle_stop(
     if clean_prompt:
         detail_lines.append(f"- **任务指令**：{_truncate_text(clean_prompt, 300)}")
     if err:
-        detail_lines.append(f"- **错误信息**：`{_truncate_text(err, 400)}`")
+        safe_err = scrub_secret_text(err, webhook_url=env_url, secret=env_secret)
+        detail_lines.append(f"- **错误信息**：`{_truncate_text(safe_err, 400)}`")
 
     sender_fn = sender or send_feishu_card
     ok, msg = sender_fn(
-        title=title,
+        title=scrub_secret_text(title, webhook_url=env_url, secret=env_secret),
         status=status,
         summary=summary,
         duration_text=duration_text,
@@ -788,7 +885,8 @@ def handle_stop(
 
         locked_state_update(state_path, mark_sent, now_ts=effective_now)
     else:
-        print(f"[hook-stop] Feishu notify skipped/failed: {msg}", file=sys.stderr)
+        safe_msg = scrub_secret_text(msg, webhook_url=env_url, secret=env_secret)
+        print(f"[hook-stop] Feishu notify skipped/failed: {safe_msg}", file=sys.stderr)
 
     return {"decision": "stop"}
 
@@ -801,12 +899,20 @@ def _read_stdin_json() -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _scrub_exc(exc: Exception) -> str:
+    return scrub_secret_text(
+        str(exc),
+        webhook_url=os.environ.get("FEISHU_WEBHOOK_URL", ""),
+        secret=os.environ.get("FEISHU_SECRET", ""),
+    )
+
+
 def _cmd_hook_pre_invocation(_args: argparse.Namespace) -> int:
     fallback = {"injectSteps": [], "terminationBehavior": ""}
     try:
         out = handle_pre_invocation(_read_stdin_json())
     except Exception as exc:
-        print(f"[hook-pre-invocation] ignored error: {exc}", file=sys.stderr)
+        print(f"[hook-pre-invocation] ignored error: {_scrub_exc(exc)}", file=sys.stderr)
         out = fallback
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -816,7 +922,7 @@ def _cmd_hook_post_tool(_args: argparse.Namespace) -> int:
     try:
         out = handle_post_tool(_read_stdin_json())
     except Exception as exc:
-        print(f"[hook-post-tool] ignored error: {exc}", file=sys.stderr)
+        print(f"[hook-post-tool] ignored error: {_scrub_exc(exc)}", file=sys.stderr)
         out = {}
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -826,7 +932,7 @@ def _cmd_hook_stop(_args: argparse.Namespace) -> int:
     try:
         out = handle_stop(_read_stdin_json())
     except Exception as exc:
-        print(f"[hook-stop] ignored error: {exc}", file=sys.stderr)
+        print(f"[hook-stop] ignored error: {_scrub_exc(exc)}", file=sys.stderr)
         out = {"decision": "stop"}
     print(json.dumps(out, ensure_ascii=False))
     return 0
