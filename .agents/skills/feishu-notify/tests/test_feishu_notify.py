@@ -915,6 +915,64 @@ class ReviewFixRegressionTests(unittest.TestCase):
         self.assertNotIn(sec, captured[0]["details"])
         self.assertNotIn("secretHook999", captured[0]["title"])
 
+    def test_unescape_cli_text_handles_newlines_tabs_inline_code_and_fences(self) -> None:
+        self.assertEqual(
+            feishu_notify.unescape_cli_text(r"- 第一项\n- 第二项\r\n\t- 子项"),
+            "- 第一项\n- 第二项\n\t- 子项",
+        )
+        # Preserve literal escape sequences inside inline backtick code spans
+        self.assertEqual(
+            feishu_notify.unescape_cli_text(r"- 修复 `\n` 与 `\r\n` 转义兼容\n- 验证通过"),
+            "- 修复 `\\n` 与 `\\r\\n` 转义兼容\n- 验证通过",
+        )
+        # Convert literal \n inside fenced code blocks passed on a single CLI line
+        self.assertEqual(
+            feishu_notify.unescape_cli_text(r"```bash\npnpm test\n```"),
+            "```bash\npnpm test\n```",
+        )
+        # Support explicit double-backslash escape \\n outside backticks
+        self.assertEqual(
+            feishu_notify.unescape_cli_text(r"显示字面量 \\n\n下一行"),
+            "显示字面量 \\n\n下一行",
+        )
+        # Normalize real CRLF while preserving real newlines
+        self.assertEqual(
+            feishu_notify.unescape_cli_text("line1\r\nline2\nline3"),
+            "line1\nline2\nline3",
+        )
+
+    def test_handle_send_unescapes_cli_newlines_in_summary_details_and_title(self) -> None:
+        captured: list[dict] = []
+
+        def fake_sender(**kwargs: object) -> tuple[bool, str]:
+            captured.append(dict(kwargs))
+            return True, "ok"
+
+        args = feishu_notify.build_cli_parser().parse_args(
+            [
+                "send",
+                "--title",
+                r"标题第一行\n第二行",
+                "--status",
+                "success",
+                "--summary",
+                r"摘要第一行\n摘要第二行",
+                "--details",
+                r"- 条目一（含 `\n` 示例）\n- 条目二\r\n- 条目三",
+                "--cwd",
+                str(self.root),
+            ]
+        )
+        rc = feishu_notify.handle_send(args, sender=fake_sender, now_ts=60000.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["title"], "标题第一行 第二行")
+        self.assertEqual(captured[0]["summary"], "摘要第一行\n摘要第二行")
+        self.assertEqual(
+            captured[0]["details"],
+            "- 条目一（含 `\\n` 示例）\n- 条目二\n- 条目三",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

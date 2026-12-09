@@ -38,3 +38,4 @@ python3 .agents/skills/feishu-notify/scripts/feishu_notify.py send \
 - `--duration`: 显式指定耗时（秒数如 `95` 或文本如 `1 分 35 秒`）；通常留空，由 `PreInvocation` Hook 自动计算精确耗时
 - `--task-key`: 按任务去重键（如 `task1`、`task2`），避免重复推送并用于多任务计时分段
 - `--conversation-id`: 可选当前对话 UUID（未传时自动关联当前工作区最近活跃父对话）
+- `--summary` / `--details` 均兼容真实换行与命令行字面转义符（`\n`、`\r\n`、`\t`），并保留行内代码 `` `\n` `` 原样展示

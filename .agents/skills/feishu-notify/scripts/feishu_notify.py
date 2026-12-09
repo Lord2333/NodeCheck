@@ -42,10 +42,39 @@ STATUS_STYLE: dict[str, tuple[str, str, str]] = {
 
 FEISHU_HOOK_PATH_RE = re.compile(r"/hook/[^/\s?#]+", re.IGNORECASE)
 DURATION_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
+CLI_ESCAPE_RE = re.compile(
+    r"(```)|(?<!`)(`[^`\n]+`)(?!`)|\\\\([nrt])|\\r\\n|\\n|\\t"
+)
 
 
 def normalize_text(text: str) -> str:
     return " ".join(text.split())
+
+
+def unescape_cli_text(text: str) -> str:
+    """Convert literal CLI escape sequences (\\n, \\r\\n, \\t) into real whitespace.
+
+    Preserves literal escapes inside single-backtick inline code spans (e.g. `\\n`)
+    and honors explicit double-backslash escapes (\\\\n -> \\n), while allowing fenced
+    code blocks passed on a single CLI line (```bash\\ncmd\\n```) to expand newlines.
+    """
+    normalized = text.replace("\r\n", "\n")
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        if match.group(2) is not None:
+            return match.group(2)
+        if match.group(3) is not None:
+            return f"\\{match.group(3)}"
+        token = match.group(0)
+        if token in ("\\r\\n", "\\n"):
+            return "\n"
+        if token == "\\t":
+            return "\t"
+        return token
+
+    return CLI_ESCAPE_RE.sub(_replace, normalized)
 
 
 def hash_prompt(text: str) -> str:
@@ -732,13 +761,17 @@ def handle_send(
         print(f"Feishu notification skipped (duplicate task-key: {task_key}).")
         return 0
 
+    clean_title = normalize_text(unescape_cli_text(args.title))
+    clean_summary = unescape_cli_text(args.summary)
+    clean_details = unescape_cli_text(args.details)
+
     sender_fn = sender or send_feishu_card
     ok, msg = sender_fn(
-        title=args.title,
+        title=clean_title,
         status=args.status,
-        summary=args.summary,
+        summary=clean_summary,
         duration_text=duration_text,
-        details=args.details,
+        details=clean_details,
         cwd=args.cwd or str(ws_root),
         project_name=ws_root.name or "NodeCheck",
         timeout=args.timeout,
