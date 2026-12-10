@@ -49,6 +49,12 @@ const CHANNEL_FIELDS: Record<string, ChannelFieldSpec[]> = {
     { key: 'botToken', label: 'Bot Token', placeholder: '123456:ABC-DEF...', secret: true },
     { key: 'chatId', label: 'Chat ID', placeholder: '-1001234567890 或用户数字 ID' },
     {
+      key: 'parseMode',
+      label: '解析格式（HTML 富文本 / text / MarkdownV2，默认 HTML）',
+      placeholder: 'HTML',
+      optional: true,
+    },
+    {
       key: 'apiBaseUrl',
       label: '自定义 API 反代（可选）',
       placeholder: 'https://api.telegram.org',
@@ -59,15 +65,21 @@ const CHANNEL_FIELDS: Record<string, ChannelFieldSpec[]> = {
   feishu: [
     { key: 'webhookUrl', label: '飞书 Webhook URL', placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', secret: true },
     { key: 'secret', label: '加签密钥（可选，HMAC-SHA256）', placeholder: '留空表示不启用签名', secret: true, optional: true },
+    {
+      key: 'msgType',
+      label: '消息格式（interactive 富文本卡片 / text，默认 interactive）',
+      placeholder: 'interactive',
+      optional: true,
+    },
   ],
   wecom: [
     { key: 'webhookUrl', label: '企业微信 Webhook URL', placeholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', secret: true },
-    { key: 'msgType', label: '消息格式（text / markdown）', placeholder: 'text', optional: true },
+    { key: 'msgType', label: '消息格式（markdown 富文本 / text）', placeholder: 'markdown', optional: true },
   ],
   pushplus: [
     { key: 'token', label: 'PushPlus Token', placeholder: '输入 PushPlus Token', secret: true },
     { key: 'topic', label: '群组编码（可选）', placeholder: '留空为一对一推送', optional: true },
-    { key: 'template', label: '模板（txt / markdown / html）', placeholder: 'txt', optional: true },
+    { key: 'template', label: '模板（html / markdown / txt）', placeholder: 'html', optional: true },
   ],
   email_cf: [
     { key: 'from', label: '发件人邮箱', placeholder: 'alerts@example.com' },

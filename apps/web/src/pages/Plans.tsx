@@ -10,8 +10,9 @@ import {
   type StagesConfig,
   type Thresholds,
 } from '@nodecheck/shared';
-import { CalendarClock, Edit2, Play, Plus, Trash2, TrendingUp } from 'lucide-react';
+import { Calculator, CalendarClock, Edit2, Play, Plus, Trash2, TrendingUp } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CostCalculatorModal } from '../components/CostCalculatorModal';
 import { CronVisualEditor } from '../components/CronVisualEditor';
 import {
   AlertBanner,
@@ -143,7 +144,11 @@ function toCostProviderEntries(
   return list;
 }
 
-export function PlansPage() {
+export interface PlansPageProps {
+  initialOpenCalculator?: boolean;
+}
+
+export function PlansPage({ initialOpenCalculator = false }: PlansPageProps = {}) {
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [providers, setProviders] = useState<ProviderAccountItem[]>([]);
   const [policies, setPolicies] = useState<NotificationPolicyItem[]>([]);
@@ -152,6 +157,7 @@ export function PlansPage() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string } | null>(null);
   const [runningPlanId, setRunningPlanId] = useState<string | null>(null);
+  const [calcModalOpen, setCalcModalOpen] = useState(initialOpenCalculator);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
@@ -604,10 +610,16 @@ export function PlansPage() {
             支持可视化周期与 5 段 Cron 双向编辑、IANA 时区、主检/复核多源探针及实时配额增量预览
           </p>
         </div>
-        <Button variant="primary" size="sm" onClick={openCreate}>
-          <Plus className="h-3.5 w-3.5" />
-          新建检测计划
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setCalcModalOpen(true)}>
+            <Calculator className="h-3.5 w-3.5" />
+            成本计算器
+          </Button>
+          <Button variant="primary" size="sm" onClick={openCreate}>
+            <Plus className="h-3.5 w-3.5" />
+            新建检测计划
+          </Button>
+        </div>
       </div>
 
       {notice ? <AlertBanner tone={notice.tone}>{notice.text}</AlertBanner> : null}
@@ -1147,6 +1159,12 @@ export function PlansPage() {
           </div>
         </div>
       </Drawer>
+
+      <CostCalculatorModal
+        open={calcModalOpen}
+        onClose={() => setCalcModalOpen(false)}
+        onPresetApplied={(text) => setNotice({ tone: 'success', text })}
+      />
     </div>
   );
 }

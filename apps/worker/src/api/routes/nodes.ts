@@ -36,6 +36,7 @@ import { and, asc, desc, eq, gte, inArray, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
+  checkBatches,
   checkPlans,
   nodeBatchSummaries,
   nodeCurrentStates,
@@ -1071,22 +1072,67 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
     const auxPrefix = `aux:${nodeRow.endpointKey}|`;
     const auxLikePattern = `${escapeLikePrefix(auxPrefix)}%`;
 
-    // Indexed lookup via idx_nbs_node_time(node_id, created_at) avoids scanning probe_observations
-    // and surfaces fresh manual check-now observations even when node_current_states is unpolluted.
+    // Indexed lookup via idx_nbs_node_time(node_id, created_at) avoids scanning probe_observations,
+    // surfaces fresh manual check-now observations, and reconciles pre-patch manual summaries
+    // so the detail header and history table never contradict each other.
     const latestSummary = await db
       .select({
         batchId: nodeBatchSummaries.batchId,
+        planId: nodeBatchSummaries.planId,
+        status: nodeBatchSummaries.status,
+        gfwBlockScope: nodeBatchSummaries.gfwBlockScope,
+        remediationHint: nodeBatchSummaries.remediationHint,
+        ruleVersion: nodeBatchSummaries.ruleVersion,
+        explanationText: nodeBatchSummaries.explanationText,
+        evidenceSummaryJson: nodeBatchSummaries.evidenceSummaryJson,
         createdAt: nodeBatchSummaries.createdAt,
+        triggerType: checkBatches.triggerType,
+        mutateHysteresis: checkBatches.mutateHysteresis,
       })
       .from(nodeBatchSummaries)
+      .leftJoin(checkBatches, eq(checkBatches.id, nodeBatchSummaries.batchId))
       .where(eq(nodeBatchSummaries.nodeId, id))
       .orderBy(desc(nodeBatchSummaries.createdAt))
       .limit(1)
       .get();
 
-    let latestBatchId = currentState?.lastBatchId ?? null;
+    const isNewerManualSummary = Boolean(
+      latestSummary &&
+        (latestSummary.triggerType === 'manual_node' ||
+          latestSummary.triggerType === 'manual_plan') &&
+        (latestSummary.mutateHysteresis === 0 || latestSummary.planId === null) &&
+        latestSummary.batchId !== currentState?.lastBatchId &&
+        latestSummary.createdAt > (currentState?.lastCheckedAt ?? 0),
+    );
+
+    const effectiveCurrentState: typeof nodeCurrentStates.$inferSelect | null =
+      isNewerManualSummary && latestSummary
+        ? {
+            nodeId: id,
+            status: latestSummary.status,
+            gfwBlockScope: latestSummary.gfwBlockScope,
+            remediationHint: latestSummary.remediationHint,
+            sourcePlanId: null,
+            lastBatchId: latestSummary.batchId,
+            lastCheckedAt: latestSummary.createdAt,
+            lastValidCheckAt:
+              normalizeNodeStatus(latestSummary.status) !== 'check_error_indeterminate'
+                ? latestSummary.createdAt
+                : (currentState?.lastValidCheckAt ?? null),
+            lastStatusChangedAt:
+              currentState &&
+              normalizeNodeStatus(currentState.status) === normalizeNodeStatus(latestSummary.status)
+                ? (currentState.lastStatusChangedAt ?? latestSummary.createdAt)
+                : latestSummary.createdAt,
+            ruleVersion: latestSummary.ruleVersion,
+            explanationText: latestSummary.explanationText,
+            evidenceSummaryJson: latestSummary.evidenceSummaryJson,
+          }
+        : (currentState ?? null);
+
+    let latestBatchId = effectiveCurrentState?.lastBatchId ?? null;
     if (latestSummary) {
-      const currentCheckedAt = currentState?.lastCheckedAt ?? 0;
+      const currentCheckedAt = effectiveCurrentState?.lastCheckedAt ?? 0;
       if (!latestBatchId || latestSummary.createdAt >= currentCheckedAt) {
         latestBatchId = latestSummary.batchId;
       }
@@ -1115,7 +1161,7 @@ export function createNodesRoutes(): Hono<ApiAppEnv> {
     );
 
     return ok(c, {
-      ...formatNodeRow(nodeRow, currentState ?? null),
+      ...formatNodeRow(nodeRow, effectiveCurrentState),
       planStates: planStateRows.map((r) => {
         const psStatus = normalizeNodeStatus(r.planState.status);
         const psGfw = maskGfwBlockFields(

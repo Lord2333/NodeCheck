@@ -33,7 +33,7 @@ import {
   type StagesConfig,
   type Thresholds,
 } from '@nodecheck/shared';
-import { and, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { createDb, type AppDb } from '../db/client';
 import {
   appSettings,
@@ -92,12 +92,19 @@ import {
   type BatchNodeResultInput,
   type ContentMode,
   type NotificationAlertType,
+  type NotificationBatchMetadata,
   type NotificationDispatchPlan,
   type NotificationPolicyInput,
   type QuietHoursConfig,
   type RecentNotificationLogInput,
   type TriggerMode,
 } from '../notifications/policy';
+import {
+  formatProviderTypeLabel,
+  formatQuotaUsageSummary,
+  type NotificationQuotaProviderUsage,
+  type NotificationQuotaSummary,
+} from '../notifications/rich-format';
 import {
   checkProviderBudgetAndCircuit,
   extractBtProbeDefaultNodeIds,
@@ -6425,7 +6432,8 @@ export async function handleFinalizeBatch(
 
     const shouldMutateHysteresis = batch.mutateHysteresis === 1 && batch.planId !== null;
     const shouldLightUpManualCurrentState =
-      !shouldMutateHysteresis && batch.triggerType === 'manual_node';
+      !shouldMutateHysteresis &&
+      (batch.triggerType === 'manual_node' || batch.triggerType === 'manual_plan');
     const existingPlanStatesMap = new Map<string, typeof nodePlanStates.$inferSelect>();
 
     if (shouldMutateHysteresis && batch.planId && snapshot.nodes.length > 0) {
@@ -6767,9 +6775,11 @@ export async function handleFinalizeBatch(
         }
       }
     } else if (shouldLightUpManualCurrentState && manualCurrentStateCandidates.length > 0) {
-      // Spec §7.1.3: For manual_node diagnostics (mutateHysteresis = 0), keep node_plan_states untouched,
-      // but light up node_current_states (sourcePlanId = null) for enabled active nodes that currently
-      // have NO node_current_states row (unchecked) or whose existing row has sourcePlanId IS NULL.
+      // For manual checks that do not mutate node_plan_states (mutateHysteresis = 0 or planId = null),
+      // keep scheduled hysteresis counters in node_plan_states untouched, while updating
+      // node_current_states (sourcePlanId = null) for enabled active nodes so Dashboard, Nodes list,
+      // and Node detail header all display the latest manual probe result immediately.
+      // Guarded monotonically by lastCheckedAt <= nowMs so delayed manual batches never overwrite newer states.
       const candidateIds = [...new Set(manualCurrentStateCandidates.map((c) => c.nodeId))];
       const enabledActiveNodeIds = new Set<string>();
       for (const chunk of chunkArray(candidateIds, D1_IN_CHUNK_SIZE)) {
@@ -6809,8 +6819,12 @@ export async function handleFinalizeBatch(
             continue;
           }
           const existingCur = existingCurByNodeId.get(item.nodeId);
-          if (existingCur && existingCur.sourcePlanId !== null) {
-            // Preserve plan-owned node_current_states row completely
+          if (
+            existingCur &&
+            (existingCur.lastBatchId === batch.id ||
+              (existingCur.lastCheckedAt !== null && existingCur.lastCheckedAt > nowMs))
+          ) {
+            // Skip duplicate retry or stale out-of-order manual batch
             continue;
           }
 
@@ -6860,7 +6874,10 @@ export async function handleFinalizeBatch(
                 .where(
                   and(
                     eq(nodeCurrentStates.nodeId, item.nodeId),
-                    isNull(nodeCurrentStates.sourcePlanId),
+                    or(
+                      isNull(nodeCurrentStates.lastCheckedAt),
+                      lte(nodeCurrentStates.lastCheckedAt, nowMs),
+                    ),
                   ),
                 ),
             );
@@ -7194,12 +7211,14 @@ export async function handleNotifyMessage(
   const effectivePlanId = payload.planId ?? batch.planId ?? null;
   let policyId = payload.notificationPolicyId ?? snapshot.notificationPolicyId ?? null;
   let planName = snapshot.planName;
+  let planTimezone: string | null = null;
 
-  if (effectivePlanId && (!policyId || !planName)) {
+  if (effectivePlanId) {
     const planRow = await db
       .select({
         name: checkPlans.name,
         notificationPolicyId: checkPlans.notificationPolicyId,
+        timezone: checkPlans.timezone,
       })
       .from(checkPlans)
       .where(eq(checkPlans.id, effectivePlanId))
@@ -7210,6 +7229,9 @@ export async function handleNotifyMessage(
       }
       if (!planName) {
         planName = planRow.name;
+      }
+      if (planRow.timezone && planRow.timezone.trim().length > 0) {
+        planTimezone = planRow.timezone.trim();
       }
     }
   }
@@ -7428,11 +7450,92 @@ export async function handleNotifyMessage(
     channelIds: enabledChannelIds,
   };
 
+  const resolvedTimezone =
+    planTimezone ?? (await loadRuntimeSettings(db)).defaultTimezone ?? 'Asia/Shanghai';
+
+  const batchTaskRows = await db
+    .select({
+      providerAccountId: checkTasks.providerAccountId,
+      costUnits: checkTasks.costUnits,
+    })
+    .from(checkTasks)
+    .where(eq(checkTasks.batchId, batch.id))
+    .all();
+
+  const usageByProviderId = new Map<string, { costUnits: number; taskCount: number }>();
+  let totalCostUnits = 0;
+  let totalTasks = 0;
+  for (const t of batchTaskRows) {
+    const cost = Math.max(0, Math.round(Number(t.costUnits) || 0));
+    totalCostUnits += cost;
+    totalTasks += 1;
+    const existing = usageByProviderId.get(t.providerAccountId);
+    if (existing) {
+      existing.costUnits += cost;
+      existing.taskCount += 1;
+    } else {
+      usageByProviderId.set(t.providerAccountId, { costUnits: cost, taskCount: 1 });
+    }
+  }
+
+  const uniqueProviderIds = [...usageByProviderId.keys()];
+  const providerInfoMap = new Map<string, { name: string; providerType: string }>();
+  for (const chunk of chunkArray(uniqueProviderIds, D1_IN_CHUNK_SIZE)) {
+    const provRows = await db
+      .select({
+        id: providerAccounts.id,
+        name: providerAccounts.name,
+        providerType: providerAccounts.providerType,
+      })
+      .from(providerAccounts)
+      .where(inArray(providerAccounts.id, chunk))
+      .all();
+    for (const p of provRows) {
+      providerInfoMap.set(p.id, { name: p.name, providerType: p.providerType });
+    }
+  }
+
+  const byProvider: NotificationQuotaProviderUsage[] = [...usageByProviderId.entries()]
+    .map(([providerAccountId, agg]) => {
+      const info = providerInfoMap.get(providerAccountId);
+      const providerType = info?.providerType ?? 'unknown';
+      const providerName = info?.name?.trim() || formatProviderTypeLabel(providerType);
+      return {
+        providerAccountId,
+        providerName,
+        providerType,
+        costUnits: agg.costUnits,
+        taskCount: agg.taskCount,
+      };
+    })
+    .sort((a, b) => {
+      if (b.costUnits !== a.costUnits) return b.costUnits - a.costUnits;
+      if (b.taskCount !== a.taskCount) return b.taskCount - a.taskCount;
+      return a.providerName.localeCompare(b.providerName);
+    });
+
+  const quotaUsage: NotificationQuotaSummary = {
+    totalCostUnits,
+    totalTasks,
+    byProvider,
+    summaryText: formatQuotaUsageSummary({ totalCostUnits, totalTasks, byProvider }),
+  };
+
+  const batchMeta: NotificationBatchMetadata = {
+    testedAtMs: batch.finishedAt ?? nowMs,
+    startedAtMs: batch.startedAt ?? null,
+    finishedAtMs: batch.finishedAt ?? nowMs,
+    timezone: resolvedTimezone,
+    triggerType: payload.triggerType ?? batch.triggerType ?? null,
+    quotaUsage,
+  };
+
   const evaluation = evaluateNotificationPolicyDetailed(
     policyInput,
     batchResults,
     recentHistoryLogs,
     nowMs,
+    batchMeta,
   );
 
   // Build idempotency sets from existing batch logs
@@ -7557,10 +7660,21 @@ export async function handleNotifyMessage(
         };
       }
 
-      const estimatedCost = estimateChannelMessageSubrequests(ch.channelType, {
-        title: plan.title,
-        content: plan.content,
-      });
+      const config = decryptedConfigs.get(ch.id) ?? {};
+      const estimatedCost = estimateChannelMessageSubrequests(
+        ch.channelType,
+        {
+          title: plan.title,
+          content: plan.content,
+          alertType: plan.alertType,
+          severity: plan.severity,
+          richReport: plan.richReport,
+        },
+        {
+          channelConfig: config,
+          nowMs,
+        },
+      );
       if (
         estimatedCost > 0 &&
         subrequestsReserved > 0 &&
@@ -7571,7 +7685,6 @@ export async function handleNotifyMessage(
       }
       subrequestsReserved += estimatedCost;
 
-      const config = decryptedConfigs.get(ch.id) ?? {};
       const result = await sendNotificationToChannel(
         {
           id: ch.id,
@@ -7585,6 +7698,7 @@ export async function handleNotifyMessage(
           alertType: plan.alertType,
           severity: plan.severity,
           templateVars: plan.templateVars,
+          richReport: plan.richReport,
         },
         {
           fetchImpl: opts?.fetchImpl,

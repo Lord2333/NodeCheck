@@ -11,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ImportDrawer } from '../components/ImportDrawer';
 import { NodeDetailDrawer } from '../components/NodeDetailDrawer';
 import {
@@ -46,6 +46,16 @@ import {
 export interface NodesPageProps {
   initialStatusFilter?: string;
 }
+
+const TERMINAL_BATCH_STATUSES = new Set([
+  'completed',
+  'partial_completed',
+  'failed',
+  'paused_budget',
+  'cancelled',
+]);
+const MANUAL_BATCH_POLL_INTERVAL_MS = 2500;
+const MANUAL_BATCH_MAX_POLLS = 60;
 
 function parseAuxPortsInput(raw: string): { ports: number[]; error: string | null } {
   const trimmed = raw.trim();
@@ -143,6 +153,7 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
     null,
   );
   const [saving, setSaving] = useState(false);
+  const [pendingManualBatchId, setPendingManualBatchId] = useState<string | null>(null);
 
   const loadNodes = useCallback(async () => {
     setLoadingNodes(true);
@@ -168,6 +179,9 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
     }
   }, [statusFilter, groupFilter, tagFilter, capabilityFilter, searchQuery]);
 
+  const loadNodesRef = useRef(loadNodes);
+  loadNodesRef.current = loadNodes;
+
   const loadSubs = useCallback(async () => {
     setLoadingSubs(true);
     try {
@@ -186,6 +200,58 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
   useEffect(() => {
     void loadNodes();
   }, [loadNodes]);
+
+  useEffect(() => {
+    if (!pendingManualBatchId) return;
+    let cancelled = false;
+    let polls = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
+      polls += 1;
+      try {
+        const res = await api.batches.detail(pendingManualBatchId);
+        if (cancelled) return;
+        const status = res?.batch?.status;
+        if (!status) {
+          setPendingManualBatchId(null);
+          return;
+        }
+        if (TERMINAL_BATCH_STATUSES.has(status)) {
+          setPendingManualBatchId(null);
+          await loadNodesRef.current();
+          if (cancelled) return;
+          const isFailure = status === 'failed' || status === 'paused_budget' || status === 'cancelled';
+          setNotice({
+            tone: isFailure ? 'warning' : 'success',
+            text: isFailure
+              ? `手动拨测结束（批次 ID：${pendingManualBatchId}，状态：${status}），节点状态已刷新。`
+              : `手动拨测已完成（批次 ID：${pendingManualBatchId}），节点状态已自动刷新。`,
+          });
+          return;
+        }
+      } catch {
+        // Transient network error: keep retrying until max polls
+      }
+      if (!cancelled && polls < MANUAL_BATCH_MAX_POLLS) {
+        timer = setTimeout(() => {
+          void pollOnce();
+        }, MANUAL_BATCH_POLL_INTERVAL_MS);
+      } else if (!cancelled) {
+        setPendingManualBatchId(null);
+      }
+    };
+
+    timer = setTimeout(() => {
+      void pollOnce();
+    }, MANUAL_BATCH_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [pendingManualBatchId]);
 
   useEffect(() => {
     void loadSubs();
@@ -268,8 +334,9 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
       setSelectedIds(new Set());
       setNotice({
         tone: 'success',
-        text: `已为选中的 ${res.nodeCount} 个节点提交手动拨测任务（批次 ID：${res.batchId}）${skippedUdp > 0 ? `，已跳过 ${skippedUdp} 个 UDP 节点` : ''}。`,
+        text: `已为选中的 ${res.nodeCount} 个节点提交手动拨测任务（批次 ID：${res.batchId}）${skippedUdp > 0 ? `，已跳过 ${skippedUdp} 个 UDP 节点` : ''}，完成后将自动刷新状态。`,
       });
+      setPendingManualBatchId(res.batchId);
     } catch (err) {
       setNotice({
         tone: 'danger',
@@ -1038,6 +1105,8 @@ export function NodesPage({ initialStatusFilter = '' }: NodesPageProps) {
         nodeId={detailNodeId}
         onClose={() => setDetailNodeId(null)}
         plans={plans}
+        onBatchTriggered={() => void loadNodes()}
+        onDataRefreshed={() => void loadNodes()}
       />
 
       {/* Manual Create/Edit Node Modal */}

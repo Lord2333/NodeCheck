@@ -23,6 +23,7 @@ import {
   type NotificationChannelDescriptor,
   type NotificationMessage,
 } from '../src/notifications/channels';
+import { APP_VERSION } from '@nodecheck/shared';
 import {
   buildMorningDigest,
   buildSystemAlertDispatch,
@@ -32,9 +33,21 @@ import {
   maskGfwBlockScopeForStatus,
   maskRemediationHintForStatus,
   type BatchNodeResultInput,
+  type NotificationBatchMetadata,
   type NotificationPolicyInput,
   type RecentNotificationLogInput,
 } from '../src/notifications/policy';
+import {
+  formatDurationLabel,
+  formatQuotaUsageSummary,
+  formatRichTestTimestamp,
+  renderEmailHtmlReport,
+  renderFeishuInteractiveCard,
+  renderRichMarkdownReport,
+  renderTelegramHtmlMessages,
+  renderWeComMarkdownMessages,
+  type NotificationRichReport,
+} from '../src/notifications/rich-format';
 import { handleCheckQueueBatch } from '../src/queue/consumer';
 import {
   estimateQueueMessageSubrequests,
@@ -3956,6 +3969,1094 @@ describe('Task 5: GFW block scope escalation notifications, cooldown bypass & V0
     expect(r2Parsed.hint).toBe('端口被墙：建议尝试切换服务端口。');
   });
 });
+
+describe('V1.0.2 Rich-Text Notification Cards & Real Quota Attribution (Requirement 6)', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  function makeSampleRichReport(
+    overrides?: Partial<NotificationRichReport>,
+  ): NotificationRichReport {
+    const testedAtMs = Date.parse('2026-12-09T04:00:42Z');
+    return {
+      kind: 'batch_summary',
+      headerTitle: '[亚太巡检] NodeCheck 巡检告警（异常 1 / 共 2）',
+      severity: 'critical',
+      alertType: 'node_result',
+      appVersion: APP_VERSION,
+      planName: '亚太巡检',
+      triggerLabel: '定时巡检',
+      batchId: 'batch_rich_001',
+      testedAtMs,
+      testedAtFormatted: formatRichTestTimestamp(testedAtMs, 'Asia/Shanghai'),
+      timezone: 'Asia/Shanghai',
+      durationSec: 42,
+      counts: {
+        total: 2,
+        healthy: 1,
+        abnormal: 1,
+        gfwBlocked: 1,
+        unreachable: 0,
+        degraded: 0,
+        indeterminate: 0,
+        recovered: 0,
+      },
+      quotaUsage: {
+        totalCostUnits: 9,
+        totalTasks: 5,
+        byProvider: [
+          {
+            providerAccountId: 'prov_bt',
+            providerName: '宝塔拨测',
+            providerType: 'bt_probe',
+            costUnits: 9,
+            taskCount: 2,
+          },
+          {
+            providerAccountId: 'prov_gp',
+            providerName: 'Globalping',
+            providerType: 'globalping',
+            costUnits: 0,
+            taskCount: 3,
+          },
+        ],
+        summaryText: formatQuotaUsageSummary({
+          totalCostUnits: 9,
+          totalTasks: 5,
+          byProvider: [
+            {
+              providerAccountId: 'prov_bt',
+              providerName: '宝塔拨测',
+              providerType: 'bt_probe',
+              costUnits: 9,
+              taskCount: 2,
+            },
+            {
+              providerAccountId: 'prov_gp',
+              providerName: 'Globalping',
+              providerType: 'globalping',
+              costUnits: 0,
+              taskCount: 3,
+            },
+          ],
+        }),
+      },
+      nodeResults: [
+        {
+          nodeDisplayName: 'HK-Core-01 (hk1.example.com:443)',
+          ipProtocolLabel: 'IPv4',
+          status: 'healthy',
+          statusLabel: '正常',
+          prevStatusLabel: '正常',
+          cnLatencySummary: '电信 38ms / 联通 44ms / 移动 51ms',
+          avgRttMs: 44,
+          statusTransition: null,
+        },
+        {
+          nodeDisplayName: 'US-LA-02 (us2.example.com:443)',
+          ipProtocolLabel: 'IPv6',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · 端口',
+          prevStatusLabel: '正常',
+          cnLatencySummary: '电信 超时 / 联通 超时 / 移动 超时',
+          avgRttMs: null,
+          statusTransition: '正常 → 被墙 · 端口',
+        },
+      ],
+      abnormalAnalysis: [
+        {
+          nodeDisplayName: 'US-LA-02 (us2.example.com:443)',
+          ipProtocolLabel: 'IPv6',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · 端口',
+          prevStatusLabel: '正常',
+          gfwBlockScopeLabel: '被墙 · 端口',
+          cnLatencySummary: '电信 超时 / 联通 超时 / 移动 超时',
+          avgRttMs: null,
+          explanationText: '被墙：海外 TCP 100% 可达，大陆 TCP 0% 可达，大陆 ICMP 可达。',
+          remediationHint: '端口被墙：建议尝试切换服务端口。',
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('formats test timestamps with timezone fallback, quota summaries, and duration labels cleanly', () => {
+    const ts = Date.parse('2026-12-09T04:00:42Z');
+    expect(formatRichTestTimestamp(ts, 'Asia/Shanghai')).toBe('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(formatRichTestTimestamp(ts, 'Invalid/Timezone_XYZ')).toBe('2026-12-09 04:00:42 (UTC)');
+
+    expect(
+      formatQuotaUsageSummary({
+        totalCostUnits: 9,
+        totalTasks: 5,
+        byProvider: [
+          { providerName: '宝塔拨测', providerType: 'bt_probe', costUnits: 9, taskCount: 2 },
+          { providerName: 'Globalping', providerType: 'globalping', costUnits: 0, taskCount: 3 },
+        ],
+      }),
+    ).toBe('共消耗 9 额度（宝塔拨测 9 额度 / 2 任务 · Globalping 免费 / 3 任务）');
+
+    expect(
+      formatQuotaUsageSummary({
+        totalCostUnits: 0,
+        totalTasks: 4,
+        byProvider: [],
+      }),
+    ).toBe('0 付费额度（共 4 任务，均来自免费探针）');
+
+    expect(
+      formatQuotaUsageSummary({
+        totalCostUnits: 0,
+        totalTasks: 0,
+        byProvider: [],
+      }),
+    ).toBe('0 额度');
+
+    expect(formatDurationLabel(42)).toBe('42 秒');
+    expect(formatDurationLabel(135)).toBe('2 分 15 秒');
+    expect(formatDurationLabel(null)).toBeNull();
+  });
+
+  it('sends Feishu interactive card by default with semantic header color, full report sections, V1.0.2 footer, valid HMAC sign, 25-row cap, and text fallback', async () => {
+    const nowMs = Date.parse('2026-12-09T04:00:45Z');
+    const secret = 'feishu_rich_card_secret_v102';
+    const richReport = makeSampleRichReport();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    const res = await sendNotificationToChannel(
+      {
+        id: 'ch_fs_rich',
+        channelType: 'feishu',
+        config: {
+          webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/rich-card-test',
+          secret,
+        },
+      },
+      {
+        title: richReport.headerTitle,
+        content: 'plain fallback content',
+        alertType: 'node_result',
+        severity: 'critical',
+        richReport,
+      },
+      {
+        nowMs,
+        fetchImpl: async (_input, init) => {
+          capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return Response.json({ code: 0, msg: 'success' });
+        },
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(capturedBodies).toHaveLength(1);
+    const capturedBody = capturedBodies[0]!;
+    expect(capturedBody['msg_type']).toBe('interactive');
+    expect(capturedBody['timestamp']).toBe(String(Math.floor(nowMs / 1000)));
+    expect(capturedBody['sign']).toBe(await computeFeishuSign(String(Math.floor(nowMs / 1000)), secret));
+
+    const card = capturedBody['card'] as {
+      config: { wide_screen_mode: boolean; enable_forward: boolean };
+      header: { template: string; title: { tag: string; content: string } };
+      elements: Array<Record<string, unknown>>;
+    };
+    expect(card.config).toMatchObject({ wide_screen_mode: true, enable_forward: true });
+    expect(card.header.template).toBe('red');
+    expect(card.header.title.tag).toBe('plain_text');
+    expect(card.header.title.content).toContain('巡检告警');
+
+    const serializedCard = JSON.stringify(card);
+    expect(serializedCard).toContain('测试时间');
+    expect(serializedCard).toContain('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(serializedCard).toContain('检测计划');
+    expect(serializedCard).toContain('42 秒');
+    expect(serializedCard).toContain('检测结果概览');
+    expect(serializedCard).toContain('本次消耗额度');
+    expect(serializedCard).toContain('共消耗 9 额度');
+    expect(serializedCard).toContain('宝塔拨测 9 额度 / 2 任务');
+    expect(serializedCard).toContain('节点检测结果');
+    expect(serializedCard).toContain('HK-Core-01');
+    expect(serializedCard).toContain('US-LA-02');
+    expect(serializedCard).toContain('电信 38ms / 联通 44ms / 移动 51ms');
+    expect(serializedCard).toContain('异常节点分析与建议');
+    expect(serializedCard).toContain('端口被墙：建议尝试切换服务端口。');
+    expect(serializedCard).toContain(`NodeCheck ${APP_VERSION}`);
+    expect(serializedCard).toContain('batch_rich_001');
+
+    // Semantic header color checks: orange (warning), green (recovery & all-healthy), blue (test)
+    const warningCard = renderFeishuInteractiveCard(
+      {
+        title: 'Degraded',
+        content: 'warn',
+        severity: 'warning',
+        alertType: 'node_result',
+        richReport: makeSampleRichReport({ severity: 'warning', alertType: 'node_result' }),
+      },
+      nowMs,
+    ) as { card: { header: { template: string } } };
+    expect(warningCard.card.header.template).toBe('orange');
+
+    const recoveryCard = renderFeishuInteractiveCard(
+      {
+        title: 'Recovered',
+        content: 'ok',
+        severity: 'info',
+        alertType: 'recovery',
+        richReport: makeSampleRichReport({
+          severity: 'info',
+          alertType: 'recovery',
+          counts: { total: 1, healthy: 1, abnormal: 0, gfwBlocked: 0, unreachable: 0, degraded: 0, indeterminate: 0, recovered: 1 },
+          abnormalAnalysis: [],
+        }),
+      },
+      nowMs,
+    ) as { card: { header: { template: string } } };
+    expect(recoveryCard.card.header.template).toBe('green');
+
+    const allHealthyCard = renderFeishuInteractiveCard(
+      {
+        title: 'All Healthy',
+        content: 'ok',
+        severity: 'info',
+        alertType: 'node_result',
+        richReport: makeSampleRichReport({
+          severity: 'info',
+          alertType: 'node_result',
+          counts: { total: 2, healthy: 2, abnormal: 0, gfwBlocked: 0, unreachable: 0, degraded: 0, indeterminate: 0, recovered: 0 },
+          abnormalAnalysis: [],
+        }),
+      },
+      nowMs,
+    ) as { card: { header: { template: string } } };
+    expect(allHealthyCard.card.header.template).toBe('green');
+
+    const testCard = renderFeishuInteractiveCard(
+      {
+        title: 'Test',
+        content: 'test',
+        severity: 'info',
+        alertType: 'test',
+        richReport: makeSampleRichReport({
+          kind: 'test',
+          severity: 'info',
+          alertType: 'test',
+          counts: { total: 0, healthy: 0, abnormal: 0, gfwBlocked: 0, unreachable: 0, degraded: 0, indeterminate: 0, recovered: 0 },
+          nodeResults: [],
+          abnormalAnalysis: [],
+        }),
+      },
+      nowMs,
+    ) as { card: { header: { template: string } } };
+    expect(testCard.card.header.template).toBe('blue');
+
+    // Row cap at 25 nodes & stays safely under 30 KB JSON limit
+    const manyNodes = Array.from({ length: 32 }, (_, i) => ({
+      nodeDisplayName: `Node-${i} (n${i}.example.com:443)`,
+      ipProtocolLabel: 'IPv4',
+      status: 'healthy' as const,
+      statusLabel: '正常',
+      prevStatusLabel: '正常',
+      cnLatencySummary: '电信 40ms / 联通 45ms / 移动 50ms',
+      avgRttMs: 45,
+      statusTransition: null,
+    }));
+    const cappedCard = renderFeishuInteractiveCard(
+      {
+        title: 'Large Batch',
+        content: 'large',
+        richReport: makeSampleRichReport({
+          nodeResults: manyNodes,
+          abnormalAnalysis: [],
+          counts: { total: 32, healthy: 32, abnormal: 0, gfwBlocked: 0, unreachable: 0, degraded: 0, indeterminate: 0, recovered: 0 },
+        }),
+      },
+      nowMs,
+    );
+    const cappedJson = JSON.stringify(cappedCard);
+    expect(cappedJson).toContain('其余 7 个节点请在控制台查看');
+    expect(utf8Encoder.encode(cappedJson).byteLength).toBeLessThan(30_000);
+
+    // Explicit msgType: 'text' falls back to legacy plain-text payload
+    let textPayload: Record<string, unknown> | null = null;
+    const textRes = await sendNotificationToChannel(
+      {
+        id: 'ch_fs_text',
+        channelType: 'feishu',
+        config: {
+          webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/text-fallback',
+          msgType: 'text',
+        },
+      },
+      {
+        title: 'Legacy Title',
+        content: 'Legacy Body',
+        richReport,
+      },
+      {
+        nowMs,
+        fetchImpl: async (_input, init) => {
+          textPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ code: 0, msg: 'success' });
+        },
+      },
+    );
+    expect(textRes.ok).toBe(true);
+    expect(textPayload).toEqual({
+      msg_type: 'text',
+      content: { text: 'Legacy Title\nLegacy Body' },
+    });
+  });
+
+  it('sends Telegram HTML rich report with XSS escaping and balanced-tag chunk splitting <= 4096 chars, and respects explicit text opt-out', async () => {
+    const nowMs = Date.parse('2026-12-09T04:00:45Z');
+    const longMultiLineExpl = Array.from(
+      { length: 220 },
+      (_, i) => `Line-${i}: <script>alert("xss")</script> & 异常链路详情（大陆 TCP 超时，海外正常）`,
+    ).join('\n');
+
+    const xssReport = makeSampleRichReport({
+      nodeResults: [
+        {
+          nodeDisplayName: '<script>evil&node</script> (a.example.com:443)',
+          ipProtocolLabel: 'IPv4',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · IP',
+          prevStatusLabel: '正常',
+          cnLatencySummary: '电信 超时 / 联通 超时 / 移动 超时',
+          avgRttMs: null,
+          statusTransition: '正常 → 被墙 · IP',
+        },
+      ],
+      abnormalAnalysis: [
+        {
+          nodeDisplayName: '<script>evil&node</script> (a.example.com:443)',
+          ipProtocolLabel: 'IPv4',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · IP',
+          prevStatusLabel: '正常',
+          gfwBlockScopeLabel: '被墙 · IP',
+          cnLatencySummary: '电信 超时 / 联通 超时 / 移动 超时',
+          avgRttMs: null,
+          explanationText: longMultiLineExpl,
+          remediationHint: '请更换 <IP> & 重新验证。',
+        },
+      ],
+    });
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const res = await sendNotificationToChannel(
+      {
+        id: 'ch_tg_rich',
+        channelType: 'telegram',
+        config: { botToken: '123456:AA_RICH_TEST', chatId: '-100888' },
+      },
+      {
+        title: xssReport.headerTitle,
+        content: 'fallback',
+        alertType: 'node_result',
+        severity: 'critical',
+        richReport: xssReport,
+      },
+      {
+        nowMs,
+        fetchImpl: async (_input, init) => {
+          sentPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return Response.json({ ok: true, result: { message_id: sentPayloads.length } });
+        },
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(sentPayloads.length).toBeGreaterThan(1);
+    for (const p of sentPayloads) {
+      expect(p.parse_mode).toBe('HTML');
+      const chunk = String(p.text);
+      expect(chunk.length).toBeLessThanOrEqual(4096);
+      expect(chunk).not.toContain('<script>');
+      // Every tag opened in a chunk must be closed in that same chunk
+      for (const tag of ['b', 'code', 'i', 'blockquote']) {
+        const opens = (chunk.match(new RegExp(`<${tag}>`, 'g')) ?? []).length;
+        const closes = (chunk.match(new RegExp(`</${tag}>`, 'g')) ?? []).length;
+        expect(opens, `balanced <${tag}>`).toBe(closes);
+      }
+    }
+
+    const joined = sentPayloads.map((p) => String(p.text)).join('\n');
+    expect(joined).toContain('&lt;script&gt;evil&amp;node&lt;/script&gt;');
+    expect(joined).toContain('<blockquote>');
+    expect(joined).toContain('测试时间');
+    expect(joined).toContain('本次消耗额度');
+    expect(joined).toContain('共消耗 9 额度');
+    expect(joined).toContain(`NodeCheck ${APP_VERSION}`);
+
+    // Explicit parseMode: 'text' opts out of HTML
+    const plainPayloads: Array<Record<string, unknown>> = [];
+    const plainRes = await sendNotificationToChannel(
+      {
+        id: 'ch_tg_plain',
+        channelType: 'telegram',
+        config: { botToken: '123456:AA_RICH_TEST', chatId: '-100888', parseMode: 'text' },
+      },
+      {
+        title: 'Plain Title',
+        content: 'Plain Body',
+        richReport: makeSampleRichReport(),
+      },
+      {
+        nowMs,
+        fetchImpl: async (_input, init) => {
+          plainPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return Response.json({ ok: true, result: { message_id: 1 } });
+        },
+      },
+    );
+    expect(plainRes.ok).toBe(true);
+    expect(plainPayloads[0]?.parse_mode).toBeUndefined();
+    expect(plainPayloads[0]?.text).toBe('Plain Title\nPlain Body');
+  });
+
+  it('sends WeCom rich Markdown when msgType=markdown with <= 4096 UTF-8 byte chunking', async () => {
+    const nowMs = Date.parse('2026-12-09T04:00:45Z');
+    const longCjkExpl = Array.from(
+      { length: 90 },
+      (_, i) => `诊断详情-${i}：海外探针连接正常，但大陆电信联通移动全部超时，触发跨境封锁告警`,
+    ).join('\n');
+    const richReport = makeSampleRichReport({
+      abnormalAnalysis: [
+        {
+          ...makeSampleRichReport().abnormalAnalysis[0]!,
+          explanationText: longCjkExpl,
+        },
+      ],
+    });
+
+    const payloads: Array<{ msgtype: string; markdown?: { content: string } }> = [];
+    const res = await sendNotificationToChannel(
+      {
+        id: 'ch_wc_md',
+        channelType: 'wecom',
+        config: {
+          webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom_md_key_123',
+          msgType: 'markdown',
+        },
+      },
+      {
+        title: richReport.headerTitle,
+        content: 'fallback',
+        richReport,
+      },
+      {
+        nowMs,
+        fetchImpl: async (_input, init) => {
+          payloads.push(
+            JSON.parse(String(init?.body ?? '{}')) as { msgtype: string; markdown?: { content: string } },
+          );
+          return Response.json({ errcode: 0, errmsg: 'ok' });
+        },
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(payloads.length).toBeGreaterThan(1);
+    for (const p of payloads) {
+      expect(p.msgtype).toBe('markdown');
+      const content = p.markdown?.content ?? '';
+      expect(utf8Encoder.encode(content).byteLength).toBeLessThanOrEqual(4096);
+    }
+    const allMd = payloads.map((p) => p.markdown?.content ?? '').join('\n');
+    expect(allMd).toContain('###');
+    expect(allMd).toContain('<font color=');
+    expect(allMd).toContain('测试时间');
+    expect(allMd).toContain('本次消耗额度');
+    expect(allMd).toContain('共消耗 9 额度');
+    expect(allMd).toContain('异常节点分析');
+    expect(allMd).toContain(`NodeCheck ${APP_VERSION}`);
+
+    // Direct helper check
+    const renderedChunks = renderWeComMarkdownMessages(
+      { title: richReport.headerTitle, content: 'x', richReport },
+      nowMs,
+    );
+    expect(renderedChunks.every((c) => utf8Encoder.encode(c).byteLength <= 4096)).toBe(true);
+  });
+
+  it('sends escaped HTML report cards alongside plain text for email_cf, email_resend, email_brevo, and supports PushPlus & Apprise rich templates', async () => {
+    const nowMs = Date.parse('2026-12-09T04:00:45Z');
+    const xssReport = makeSampleRichReport({
+      nodeResults: [
+        {
+          nodeDisplayName: '<img src=x onerror=alert(1)> & HK-1',
+          ipProtocolLabel: '双栈',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · 端口',
+          prevStatusLabel: '正常',
+          cnLatencySummary: '电信 超时 / 联通 50ms / 移动 超时',
+          avgRttMs: 50,
+          statusTransition: '正常 → 被墙 · 端口',
+        },
+      ],
+      abnormalAnalysis: [
+        {
+          nodeDisplayName: '<img src=x onerror=alert(1)> & HK-1',
+          ipProtocolLabel: '双栈',
+          status: 'gfw_blocked',
+          statusLabel: '被墙 · 端口',
+          prevStatusLabel: '正常',
+          gfwBlockScopeLabel: '被墙 · 端口',
+          cnLatencySummary: '电信 超时 / 联通 50ms / 移动 超时',
+          avgRttMs: 50,
+          explanationText: '包含 <script>bad()</script> 的分析文本',
+          remediationHint: '建议更换端口',
+        },
+      ],
+    });
+    const richMsg: NotificationMessage = {
+      title: xssReport.headerTitle,
+      content: 'Plain text summary',
+      alertType: 'node_result',
+      severity: 'critical',
+      richReport: xssReport,
+    };
+
+    // 1) email_cf
+    const cfPayloads: Array<Record<string, unknown>> = [];
+    const cfRes = await sendNotificationToChannel(
+      {
+        id: 'ch_em_cf',
+        channelType: 'email_cf',
+        config: { from: 'noreply@nodecheck.example', to: 'ops@nodecheck.example' },
+      },
+      richMsg,
+      {
+        nowMs,
+        emailBinding: {
+          async send(payload) {
+            cfPayloads.push(payload as Record<string, unknown>);
+          },
+        },
+      },
+    );
+    expect(cfRes.ok).toBe(true);
+    expect(cfPayloads[0]?.text).toBe('Plain text summary');
+    const cfHtml = String(cfPayloads[0]?.html ?? '');
+    expect(cfHtml).toContain('<table');
+    expect(cfHtml).toContain('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(cfHtml).toContain('共消耗 9 额度');
+    expect(cfHtml).toContain('建议更换端口');
+    expect(cfHtml).toContain(`NodeCheck ${APP_VERSION}`);
+    expect(cfHtml).not.toContain('<img src=x');
+    expect(cfHtml).not.toContain('<script>bad()');
+    expect(cfHtml).toContain('&lt;img src=x onerror=alert(1)&gt; &amp; HK-1');
+
+    // 2) email_resend
+    let resendBody: Record<string, unknown> | null = null;
+    const resendRes = await sendNotificationToChannel(
+      {
+        id: 'ch_em_rs',
+        channelType: 'email_resend',
+        config: { apiKey: 're_test_key', from: 'noreply@nodecheck.example', to: 'ops@nodecheck.example' },
+      },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          resendBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ id: 'em_1' });
+        },
+      },
+    );
+    expect(resendRes.ok).toBe(true);
+    expect(resendBody?.['text']).toBe('Plain text summary');
+    expect(String(resendBody?.['html'] ?? '')).toContain('共消耗 9 额度');
+
+    // 3) email_brevo
+    let brevoBody: Record<string, unknown> | null = null;
+    const brevoRes = await sendNotificationToChannel(
+      {
+        id: 'ch_em_br',
+        channelType: 'email_brevo',
+        config: { apiKey: 'xkeysib_test', from: 'noreply@nodecheck.example', to: 'ops@nodecheck.example' },
+      },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          brevoBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ messageId: '<m@b>' });
+        },
+      },
+    );
+    expect(brevoRes.ok).toBe(true);
+    expect(brevoBody?.['textContent']).toBe('Plain text summary');
+    expect(String(brevoBody?.['htmlContent'] ?? '')).toContain('共消耗 9 额度');
+
+    // 4) PushPlus html & markdown templates when richReport is present
+    let ppHtmlBody: Record<string, unknown> | null = null;
+    await sendNotificationToChannel(
+      { id: 'ch_pp_html', channelType: 'pushplus', config: { token: 'pp_tok_1234', template: 'html' } },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          ppHtmlBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ code: 200, msg: 'ok' });
+        },
+      },
+    );
+    expect(String(ppHtmlBody?.['content'] ?? '')).toContain('<table');
+    expect(String(ppHtmlBody?.['content'] ?? '')).toContain('共消耗 9 额度');
+
+    let ppMdBody: Record<string, unknown> | null = null;
+    await sendNotificationToChannel(
+      { id: 'ch_pp_md', channelType: 'pushplus', config: { token: 'pp_tok_1234', template: 'markdown' } },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          ppMdBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ code: 200, msg: 'ok' });
+        },
+      },
+    );
+    expect(String(ppMdBody?.['content'] ?? '')).toContain('## ');
+    expect(String(ppMdBody?.['content'] ?? '')).toContain('测试时间');
+    expect(String(ppMdBody?.['content'] ?? '')).toContain('共消耗 9 额度');
+
+    // 5) Apprise html & markdown formats when richReport is present
+    let apMdBody: Record<string, unknown> | null = null;
+    await sendNotificationToChannel(
+      {
+        id: 'ch_ap_md',
+        channelType: 'apprise',
+        config: { url: 'https://apprise.example.com/notify', format: 'markdown' },
+      },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          apMdBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ error: null });
+        },
+      },
+    );
+    expect(String(apMdBody?.['body'] ?? '')).toBe(renderRichMarkdownReport(richMsg, nowMs));
+
+    let apHtmlBody: Record<string, unknown> | null = null;
+    await sendNotificationToChannel(
+      {
+        id: 'ch_ap_html',
+        channelType: 'apprise',
+        config: { url: 'https://apprise.example.com/notify', format: 'html' },
+      },
+      richMsg,
+      {
+        nowMs,
+        fetchImpl: async (_url, init) => {
+          apHtmlBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return Response.json({ error: null });
+        },
+      },
+    );
+    expect(String(apHtmlBody?.['body'] ?? '')).toBe(renderEmailHtmlReport(richMsg, nowMs));
+  });
+
+  it('end-to-end handleNotifyMessage aggregates real D1 check_tasks.cost_units across providers and delivers rich Feishu, Telegram, and Email cards', async () => {
+    const db = createDb(env.DB);
+    const t0 = Date.parse('2026-12-09T04:00:00Z'); // 12:00:00 Asia/Shanghai
+    const tFinished = t0 + 42_000; // 12:00:42 Asia/Shanghai (42s duration)
+
+    // Seed providers: Baota (paid credits) + Globalping (free)
+    await db.insert(providerAccounts).values([
+      {
+        id: 'prov_bt_e2e',
+        providerType: 'bt_probe',
+        name: '宝塔拨测',
+        enabled: 1,
+        priority: 100,
+        configJson: '{}',
+        capabilitiesJson: '{}',
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: 'prov_gp_e2e',
+        providerType: 'globalping',
+        name: 'Globalping',
+        enabled: 1,
+        priority: 90,
+        configJson: '{}',
+        capabilitiesJson: '{}',
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    ]);
+
+    // Seed 2 nodes (1 healthy IPv4, 1 gfw_blocked IPv6)
+    await db.insert(nodes).values([
+      {
+        id: 'n_rich_ok',
+        name: 'HK-Edge-01',
+        host: 'hk1.example.com',
+        port: 443,
+        endpointKey: 'hk1.example.com:443',
+        identityKey: 'id_n_rich_ok',
+        transportFamily: 'tcp',
+        probeCapability: 'tcp_supported',
+        sourceType: 'manual',
+        detectedIpProtocol: 'ipv4',
+        ipProtocolSource: 'dns_a_only',
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: 'n_rich_gfw',
+        name: 'US-LA-02',
+        host: 'us2.example.com',
+        port: 443,
+        endpointKey: 'us2.example.com:443',
+        identityKey: 'id_n_rich_gfw',
+        transportFamily: 'tcp',
+        probeCapability: 'tcp_supported',
+        sourceType: 'manual',
+        detectedIpProtocol: 'ipv6',
+        ipProtocolSource: 'dns_aaaa_only',
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    ]);
+
+    // Seed Feishu + Telegram + Resend Email channels
+    const fsSecret = 'e2e_feishu_rich_secret';
+    await db.insert(notificationChannels).values([
+      {
+        id: 'ch_e2e_fs',
+        name: 'E2E Feishu',
+        channelType: 'feishu',
+        enabled: 1,
+        configEncrypted: await encryptSecret(
+          env.APP_MASTER_KEY,
+          JSON.stringify({
+            webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/e2e-rich',
+            secret: fsSecret,
+          }),
+          'notification_channels:ch_e2e_fs:config',
+        ),
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: 'ch_e2e_tg',
+        name: 'E2E Telegram',
+        channelType: 'telegram',
+        enabled: 1,
+        configEncrypted: await encryptSecret(
+          env.APP_MASTER_KEY,
+          JSON.stringify({ botToken: '777888:AA_E2E_RICH_TG', chatId: '-100777' }),
+          'notification_channels:ch_e2e_tg:config',
+        ),
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: 'ch_e2e_em',
+        name: 'E2E Resend',
+        channelType: 'email_resend',
+        enabled: 1,
+        configEncrypted: await encryptSecret(
+          env.APP_MASTER_KEY,
+          JSON.stringify({
+            apiKey: 're_e2e_rich_key',
+            from: 'alerts@nodecheck.example',
+            to: 'ops@nodecheck.example',
+          }),
+          'notification_channels:ch_e2e_em:config',
+        ),
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    ]);
+
+    await db.insert(notificationPolicies).values({
+      id: 'pol_e2e_rich',
+      name: 'E2E Rich Policy',
+      channelIdsJson: JSON.stringify(['ch_e2e_fs', 'ch_e2e_tg', 'ch_e2e_em']),
+      contentMode: 'all_nodes',
+      aggregationMode: 'batch_summary',
+      triggerMode: 'every_run',
+      cooldownMin: 60,
+      repeatIntervalHr: 0,
+      systemAlertsEnabled: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(checkPlans).values({
+      id: 'plan_e2e_rich',
+      name: '亚太核心巡检',
+      enabled: 1,
+      targetSelectorJson: '{"mode":"all"}',
+      cronExpr: '*/15 * * * *',
+      timezone: 'Asia/Shanghai',
+      checkStrategy: 'full',
+      stagesConfigJson: '{}',
+      pollingConfigJson: '{}',
+      thresholdsJson: '{}',
+      notificationPolicyId: 'pol_e2e_rich',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    await db.insert(checkBatches).values({
+      id: 'batch_e2e_rich',
+      planId: 'plan_e2e_rich',
+      triggerType: 'scheduled',
+      mutateHysteresis: 1,
+      sendNotifications: 1,
+      scheduledForUtc: t0,
+      status: 'completed',
+      currentStage: 'done',
+      ruleVersion: 'v2.0',
+      snapshotJson: JSON.stringify({ planName: '亚太核心巡检', notificationPolicyId: 'pol_e2e_rich' }),
+      totalTasks: 4,
+      completedTasks: 4,
+      failedTasks: 0,
+      deadlineAt: t0 + 300_000,
+      startedAt: t0,
+      finishedAt: tFinished,
+    });
+
+    // Seed real check_tasks with cost_units: Baota (4 + 5 = 9 credits, 2 tasks) + Globalping (0 + 0 = 0, 2 tasks)
+    await db.insert(checkTasks).values([
+      {
+        id: 'task_bt_1',
+        batchId: 'batch_e2e_rich',
+        providerAccountId: 'prov_bt_e2e',
+        targetKey: 'hk1.example.com:443',
+        checkType: 'tcping',
+        phase: 'primary',
+        targetHost: 'hk1.example.com',
+        targetPort: 443,
+        probeSelectionJson: '{"groups":["cn_ct","cn_cu","cn_cm"]}',
+        idempotencyKey: 'idem_rich_bt_1',
+        stage: 'completed',
+        costUnits: 4,
+        deadlineAt: t0 + 300_000,
+        updatedAt: tFinished,
+      },
+      {
+        id: 'task_bt_2',
+        batchId: 'batch_e2e_rich',
+        providerAccountId: 'prov_bt_e2e',
+        targetKey: 'us2.example.com:443',
+        checkType: 'tcping',
+        phase: 'primary',
+        targetHost: 'us2.example.com',
+        targetPort: 443,
+        probeSelectionJson: '{"groups":["cn_ct","cn_cu","cn_cm"]}',
+        idempotencyKey: 'idem_rich_bt_2',
+        stage: 'completed',
+        costUnits: 5,
+        deadlineAt: t0 + 300_000,
+        updatedAt: tFinished,
+      },
+      {
+        id: 'task_gp_1',
+        batchId: 'batch_e2e_rich',
+        providerAccountId: 'prov_gp_e2e',
+        targetKey: 'hk1.example.com:443',
+        checkType: 'tcping',
+        phase: 'review',
+        targetHost: 'hk1.example.com',
+        targetPort: 443,
+        probeSelectionJson: '{"groups":["overseas"]}',
+        idempotencyKey: 'idem_rich_gp_1',
+        stage: 'completed',
+        costUnits: 0,
+        deadlineAt: t0 + 300_000,
+        updatedAt: tFinished,
+      },
+      {
+        id: 'task_gp_2',
+        batchId: 'batch_e2e_rich',
+        providerAccountId: 'prov_gp_e2e',
+        targetKey: 'us2.example.com:443',
+        checkType: 'tcping',
+        phase: 'review',
+        targetHost: 'us2.example.com',
+        targetPort: 443,
+        probeSelectionJson: '{"groups":["overseas"]}',
+        idempotencyKey: 'idem_rich_gp_2',
+        stage: 'completed',
+        costUnits: 0,
+        deadlineAt: t0 + 300_000,
+        updatedAt: tFinished,
+      },
+    ]);
+
+    await db.insert(nodeBatchSummaries).values([
+      {
+        id: 'nbs_rich_ok',
+        batchId: 'batch_e2e_rich',
+        planId: 'plan_e2e_rich',
+        nodeId: 'n_rich_ok',
+        status: 'healthy',
+        gfwBlockScope: 'none',
+        ruleVersion: 'v2.0',
+        cnTcpSuccessRate: 100,
+        overseasTcpSuccessRate: 100,
+        avgRttMs: 44,
+        explanationText: '节点正常：大陆三网与海外探针全部可达',
+        evidenceSummaryJson: JSON.stringify({
+          groups: {
+            cn_ct: { total: 1, success: 1, failed: 0, successRatePct: 100, avgRttMs: 38, minRttMs: 38, maxRttMs: 38, state: 'group_ok', failedProviderAccountIds: [], controlConfirmedHealthy: null },
+            cn_cu: { total: 1, success: 1, failed: 0, successRatePct: 100, avgRttMs: 44, minRttMs: 44, maxRttMs: 44, state: 'group_ok', failedProviderAccountIds: [], controlConfirmedHealthy: null },
+            cn_cm: { total: 1, success: 1, failed: 0, successRatePct: 100, avgRttMs: 51, minRttMs: 51, maxRttMs: 51, state: 'group_ok', failedProviderAccountIds: [], controlConfirmedHealthy: null },
+          },
+        }),
+        createdAt: tFinished,
+      },
+      {
+        id: 'nbs_rich_gfw',
+        batchId: 'batch_e2e_rich',
+        planId: 'plan_e2e_rich',
+        nodeId: 'n_rich_gfw',
+        status: 'gfw_blocked',
+        gfwBlockScope: 'port_blocked',
+        remediationHint: '端口被墙：建议尝试切换服务端口。',
+        ruleVersion: 'v2.0',
+        cnTcpSuccessRate: 0,
+        overseasTcpSuccessRate: 100,
+        avgRttMs: null,
+        explanationText: '被墙：大陆 TCP 全部超时，海外 TCP 与大陆 ICMP 正常',
+        evidenceSummaryJson: JSON.stringify({
+          groups: {
+            cn_ct: { total: 1, success: 0, failed: 1, successRatePct: 0, avgRttMs: null, minRttMs: null, maxRttMs: null, state: 'group_failed', failedProviderAccountIds: [], controlConfirmedHealthy: true },
+            cn_cu: { total: 1, success: 0, failed: 1, successRatePct: 0, avgRttMs: null, minRttMs: null, maxRttMs: null, state: 'group_failed', failedProviderAccountIds: [], controlConfirmedHealthy: true },
+            cn_cm: { total: 1, success: 0, failed: 1, successRatePct: 0, avgRttMs: null, minRttMs: null, maxRttMs: null, state: 'group_failed', failedProviderAccountIds: [], controlConfirmedHealthy: true },
+          },
+        }),
+        createdAt: tFinished,
+      },
+    ]);
+
+    let feishuBody: Record<string, unknown> | null = null;
+    let telegramBody: Record<string, unknown> | null = null;
+    let resendBody: Record<string, unknown> | null = null;
+
+    await handleNotifyMessage(
+      env,
+      { type: 'queue_notify', batchId: 'batch_e2e_rich', planId: 'plan_e2e_rich' },
+      {
+        nowMs: tFinished + 1_000,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (url.includes('open.feishu.cn')) {
+            feishuBody = parsed;
+            return Response.json({ code: 0, msg: 'success' });
+          }
+          if (url.includes('api.telegram.org')) {
+            telegramBody = parsed;
+            return Response.json({ ok: true, result: { message_id: 1 } });
+          }
+          if (url.includes('api.resend.com')) {
+            resendBody = parsed;
+            return Response.json({ id: 'em_e2e_1' });
+          }
+          return Response.json({ ok: true });
+        },
+      },
+    );
+
+    // 1) Feishu Interactive Card assertions
+    expect(feishuBody).not.toBeNull();
+    expect(feishuBody?.['msg_type']).toBe('interactive');
+    expect(feishuBody?.['sign']).toBe(
+      await computeFeishuSign(String(Math.floor((tFinished + 1_000) / 1000)), fsSecret),
+    );
+    const fsJson = JSON.stringify(feishuBody);
+    expect(fsJson).toContain('"template":"red"');
+    expect(fsJson).toContain('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(fsJson).toContain('亚太核心巡检');
+    expect(fsJson).toContain('42 秒');
+    expect(fsJson).toContain('HK-Edge-01');
+    expect(fsJson).toContain('US-LA-02');
+    expect(fsJson).toContain('电信 38ms / 联通 44ms / 移动 51ms');
+    expect(fsJson).toContain('端口被墙：建议尝试切换服务端口。');
+    expect(fsJson).toContain('共消耗 9 额度（宝塔拨测 9 额度 / 2 任务 · Globalping 免费 / 2 任务）');
+    expect(fsJson).toContain(`NodeCheck ${APP_VERSION}`);
+
+    // 2) Telegram HTML assertions
+    expect(telegramBody).not.toBeNull();
+    expect(telegramBody?.['parse_mode']).toBe('HTML');
+    const tgText = String(telegramBody?.['text'] ?? '');
+    expect(tgText).toContain('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(tgText).toContain('共消耗 9 额度（宝塔拨测 9 额度 / 2 任务 · Globalping 免费 / 2 任务）');
+    expect(tgText).toContain('<blockquote>');
+    expect(tgText).toContain('端口被墙：建议尝试切换服务端口。');
+    expect(tgText).toContain(`NodeCheck ${APP_VERSION}`);
+
+    // 3) Email HTML assertions
+    expect(resendBody).not.toBeNull();
+    const emHtml = String(resendBody?.['html'] ?? '');
+    expect(emHtml).toContain('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(emHtml).toContain('共消耗 9 额度（宝塔拨测 9 额度 / 2 任务 · Globalping 免费 / 2 任务）');
+    expect(emHtml).toContain('HK-Edge-01');
+    expect(emHtml).toContain('US-LA-02');
+    expect(emHtml).toContain('端口被墙：建议尝试切换服务端口。');
+    expect(emHtml).toContain(`NodeCheck ${APP_VERSION}`);
+
+    // Also verify policy evaluateNotificationPolicyDetailed with 5th batchMeta arg populates templateVars & plain content
+    const meta: NotificationBatchMetadata = {
+      testedAtMs: tFinished,
+      startedAtMs: t0,
+      finishedAtMs: tFinished,
+      timezone: 'Asia/Shanghai',
+      triggerType: 'scheduled',
+      quotaUsage: {
+        totalCostUnits: 9,
+        totalTasks: 4,
+        byProvider: [
+          { providerName: '宝塔拨测', providerType: 'bt_probe', costUnits: 9, taskCount: 2 },
+          { providerName: 'Globalping', providerType: 'globalping', costUnits: 0, taskCount: 2 },
+        ],
+        summaryText: '共消耗 9 额度（宝塔拨测 9 额度 / 2 任务 · Globalping 免费 / 2 任务）',
+      },
+    };
+    const evalRes = evaluateNotificationPolicyDetailed(
+      {
+        contentMode: 'all_nodes',
+        aggregationMode: 'batch_summary',
+        triggerMode: 'every_run',
+        cooldownMin: 60,
+        channelIds: ['c1'],
+      },
+      [
+        {
+          nodeId: 'n1',
+          nodeName: 'HK-1',
+          status: 'healthy',
+          prevStatus: 'healthy',
+          statusChanged: false,
+        },
+      ],
+      [],
+      tFinished,
+      meta,
+    );
+    expect(evalRes.dispatches).toHaveLength(1);
+    const dispatch = evalRes.dispatches[0]!;
+    expect(dispatch.richReport).toBeDefined();
+    expect(dispatch.templateVars.appVersion).toBe(APP_VERSION);
+    expect(dispatch.templateVars.totalCostUnits).toBe(9);
+    expect(dispatch.templateVars.testedAt).toBe('2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(dispatch.content).toContain('测试时间：2026-12-09 12:00:42 (Asia/Shanghai)');
+    expect(dispatch.content).toContain('消耗额度：共消耗 9 额度');
+  });
+});
+
 
 
 

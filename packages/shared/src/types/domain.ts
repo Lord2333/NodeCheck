@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+export const APP_SEMVER = '1.0.3' as const;
+export const APP_VERSION = `V${APP_SEMVER}` as const;
+
 export const NodeStatusValues = [
   'healthy',
   'partial_degraded',

@@ -1,4 +1,9 @@
-import { estimateSystemCost, normalizeNodeStatus } from '@nodecheck/shared';
+import {
+  IpProtocolSchema,
+  estimateSystemCost,
+  normalizeNodeStatus,
+  type IpProtocol,
+} from '@nodecheck/shared';
 import { and, asc, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import { buildLiveCostEstimateInput } from '../api/helpers';
 import type { AppDb } from '../db/client';
@@ -11,6 +16,7 @@ import {
   providerAccounts,
   subscriptions,
 } from '../db/schema';
+import { normalizeEvidenceSummary } from '../engine/rollup';
 import {
   sendNotificationToChannel,
   type EmailBindingLike,
@@ -18,7 +24,10 @@ import {
 import {
   buildMorningDigest,
   buildSystemAlertDispatch,
+  formatCnLatencySummary,
   isInQuietHours,
+  maskGfwBlockScopeForStatus,
+  maskRemediationHintForStatus,
   type MorningDigestSourceEntry,
   type NotificationPolicyInput,
   type QuietHoursConfig,
@@ -314,6 +323,21 @@ export async function runQuietHoursMorningDigests(
       seenEventKeys.add(eventKey);
       const nodeRow = log.nodeId ? nodeMap.get(log.nodeId) : undefined;
       const stateRow = log.nodeId ? stateMap.get(log.nodeId) : undefined;
+      const resolvedStatus = stateRow?.status
+        ? normalizeNodeStatus(stateRow.status)
+        : 'endpoint_unreachable';
+      const parsedIpProto = IpProtocolSchema.safeParse(nodeRow?.detectedIpProtocol);
+      const ipProtocol: IpProtocol | null = parsedIpProto.success ? parsedIpProto.data : null;
+      let cnLatencySummary: string | null = null;
+      if (stateRow?.evidenceSummaryJson) {
+        try {
+          cnLatencySummary = formatCnLatencySummary(
+            normalizeEvidenceSummary(JSON.parse(stateRow.evidenceSummaryJson)),
+          );
+        } catch {
+          cnLatencySummary = null;
+        }
+      }
       sourceEntries.push({
         channelId: log.channelId,
         nodeId: log.nodeId,
@@ -321,9 +345,11 @@ export async function runQuietHoursMorningDigests(
         nodeName: nodeRow?.name ?? log.nodeId ?? '未知节点',
         host: nodeRow?.host,
         port: nodeRow?.port,
-        status: stateRow?.status
-          ? normalizeNodeStatus(stateRow.status)
-          : 'endpoint_unreachable',
+        status: resolvedStatus,
+        gfwBlockScope: maskGfwBlockScopeForStatus(resolvedStatus, stateRow?.gfwBlockScope),
+        remediationHint: maskRemediationHintForStatus(resolvedStatus, stateRow?.remediationHint),
+        ipProtocol,
+        cnLatencySummary,
         explanationText: stateRow?.explanationText ?? null,
         suppressedAt: log.sentAt,
         morningDigestEligible: true,
@@ -361,6 +387,7 @@ export async function runQuietHoursMorningDigests(
             alertType: digest.alertType,
             severity: digest.severity,
             templateVars: digest.templateVars,
+            richReport: digest.richReport,
           },
           {
             fetchImpl: opts?.fetchImpl,
@@ -528,6 +555,7 @@ export async function triggerSystemAlertOncePerUtcDay(
           alertType: plan.alertType,
           severity: plan.severity,
           templateVars: plan.templateVars,
+          richReport: plan.richReport,
         },
         {
           fetchImpl: opts?.fetchImpl,

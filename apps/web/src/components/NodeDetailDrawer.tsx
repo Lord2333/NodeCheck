@@ -34,10 +34,20 @@ export interface NodeDetailDrawerProps {
   onClose: () => void;
   plans?: PlanItem[];
   onBatchTriggered?: (batchId: string) => void;
+  onDataRefreshed?: () => void;
 }
 
 const PROBE_GROUPS: readonly ProbeGroup[] = ['cn_ct', 'cn_cu', 'cn_cm', 'overseas', 'other'];
 const ALL_CHECK_TYPES: readonly CheckType[] = ['tcping', 'icmp_ping', 'dns', 'tls_sni'];
+const TERMINAL_BATCH_STATUSES = new Set([
+  'completed',
+  'partial_completed',
+  'failed',
+  'paused_budget',
+  'cancelled',
+]);
+const MANUAL_BATCH_POLL_INTERVAL_MS = 2500;
+const MANUAL_BATCH_MAX_POLLS = 60;
 
 function parseAuxPortLabel(targetKey: string): string | null {
   if (!targetKey.startsWith('aux:')) return null;
@@ -50,6 +60,7 @@ export function NodeDetailDrawer({
   onClose,
   plans = [],
   onBatchTriggered,
+  onDataRefreshed,
 }: NodeDetailDrawerProps) {
   const [detail, setDetail] = useState<NodeDetailData | null>(null);
   const [history, setHistory] = useState<NodeHistoryData | null>(null);
@@ -69,8 +80,11 @@ export function NodeDetailDrawer({
   const [triggerNotice, setTriggerNotice] = useState<{ tone: 'success' | 'danger'; text: string } | null>(
     null,
   );
+  const [pollingBatchId, setPollingBatchId] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
+  const onDataRefreshedRef = useRef(onDataRefreshed);
+  onDataRefreshedRef.current = onDataRefreshed;
 
   const loadData = useCallback(async (id: string) => {
     const seq = ++requestSeqRef.current;
@@ -101,6 +115,7 @@ export function NodeDetailDrawer({
     setDiagPlanId('');
     setMutateHysteresis(false);
     setSendNotifications(false);
+    setPollingBatchId(null);
     setError(null);
 
     if (nodeId) {
@@ -118,6 +133,59 @@ export function NodeDetailDrawer({
       requestSeqRef.current += 1;
     };
   }, [nodeId, loadData]);
+
+  useEffect(() => {
+    if (!pollingBatchId || !nodeId) return;
+    let cancelled = false;
+    let polls = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
+      polls += 1;
+      try {
+        const res = await api.batches.detail(pollingBatchId);
+        if (cancelled) return;
+        const status = res?.batch?.status;
+        if (!status) {
+          setPollingBatchId(null);
+          return;
+        }
+        if (TERMINAL_BATCH_STATUSES.has(status)) {
+          setPollingBatchId(null);
+          await loadData(nodeId);
+          if (cancelled) return;
+          onDataRefreshedRef.current?.();
+          const isFailure = status === 'failed' || status === 'paused_budget' || status === 'cancelled';
+          setTriggerNotice({
+            tone: isFailure ? 'danger' : 'success',
+            text: isFailure
+              ? `单节点诊断结束（批次 ID: ${pollingBatchId}，状态：${status}），已刷新节点状态与证据。`
+              : `单节点诊断已完成（批次 ID: ${pollingBatchId}），已自动刷新节点状态与证据。`,
+          });
+          return;
+        }
+      } catch {
+        // Transient network error: keep retrying until max polls
+      }
+      if (!cancelled && polls < MANUAL_BATCH_MAX_POLLS) {
+        timer = setTimeout(() => {
+          void pollOnce();
+        }, MANUAL_BATCH_POLL_INTERVAL_MS);
+      } else if (!cancelled) {
+        setPollingBatchId(null);
+      }
+    };
+
+    timer = setTimeout(() => {
+      void pollOnce();
+    }, MANUAL_BATCH_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [pollingBatchId, nodeId, loadData]);
 
   const planOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -147,6 +215,12 @@ export function NodeDetailDrawer({
     });
   };
 
+  const handleRefreshEvidence = async () => {
+    if (!detail) return;
+    await loadData(detail.id);
+    onDataRefreshedRef.current?.();
+  };
+
   const handleRefreshDns = async () => {
     if (!nodeId) return;
     setRefreshingDns(true);
@@ -160,6 +234,7 @@ export function NodeDetailDrawer({
           : `DNS 刷新失败：${res.dohError ?? 'DoH 查询异常'}`,
       });
       await loadData(nodeId);
+      onDataRefreshedRef.current?.();
     } catch (err) {
       setTriggerNotice({
         tone: 'danger',
@@ -188,8 +263,9 @@ export function NodeDetailDrawer({
       const notifyDesc = sendNotifications ? '触发告警通知' : '不发告警';
       setTriggerNotice({
         tone: 'success',
-        text: `已提交单节点诊断任务（批次 ID: ${res.batchId}），本次配置：${hysteresisDesc}，${notifyDesc}。`,
+        text: `已提交单节点诊断任务（批次 ID: ${res.batchId}），本次配置：${hysteresisDesc}，${notifyDesc}；完成后将自动刷新状态。`,
       });
+      setPollingBatchId(res.batchId);
       onBatchTriggered?.(res.batchId);
     } catch (err) {
       setDiagError(err instanceof ApiClientError ? err.message : '触发单节点检测失败');
@@ -254,7 +330,7 @@ export function NodeDetailDrawer({
         footer={
           detail ? (
             <div className="flex w-full items-center justify-between gap-2">
-              <Button variant="outline" size="sm" onClick={() => void loadData(detail.id)} disabled={loading}>
+              <Button variant="outline" size="sm" onClick={() => void handleRefreshEvidence()} disabled={loading}>
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 刷新证据
               </Button>
@@ -758,7 +834,7 @@ export function NodeDetailDrawer({
           <div className="flex items-start gap-2 rounded-md border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900">
             <ShieldAlert className="h-4 w-4 text-[#1D4ED8] shrink-0 mt-0.5" />
             <span>
-              默认以<strong>只读诊断模式</strong>运行：不会改变定时计划的连续异常计数（迟滞状态机），也不会向通知渠道发送告警。
+              默认以<strong>即时诊断模式</strong>运行：本次结果会立即更新当前展示状态与证据，不会改变定时计划的连续异常计数（迟滞状态机），也不会向通知渠道发送告警。
             </span>
           </div>
 
@@ -825,7 +901,7 @@ export function NodeDetailDrawer({
               checked={mutateHysteresis}
               onChange={setMutateHysteresis}
               label="写回节点迟滞状态机（mutateHysteresis）"
-              description="默认关闭；勾选后本次结果将影响定时巡检的连续失败/恢复计数。"
+              description="默认关闭（仍会更新首页与节点页当前展示状态）；勾选后本次结果将同步影响定时巡检的连续失败/恢复计数。"
             />
             <Switch
               id="diag-send-notify"

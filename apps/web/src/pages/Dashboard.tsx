@@ -379,7 +379,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                   })}
 
                   <div className="pt-1 flex justify-end">
-                    <Button variant="outline" size="xs" onClick={() => onNavigate('/settings')}>
+                    <Button variant="outline" size="xs" onClick={() => onNavigate('/plans?calculator=1')}>
                       前往成本与配额计算器调优
                     </Button>
                   </div>
@@ -397,7 +397,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                 <Cpu className="h-4 w-4 text-slate-500" />
                 <CardTitle>探针供应商健康与日预算</CardTitle>
               </div>
-              <Button variant="ghost" size="xs" onClick={() => onNavigate('/settings')}>
+              <Button variant="ghost" size="xs" onClick={() => onNavigate('/settings/providers')}>
                 管理供应商
               </Button>
             </CardHeader>
@@ -489,7 +489,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                   title="尚未配置探针供应商"
                   description="前往「设置」添加 Globalping、自建探针或宝塔拨测账号以启动巡检。"
                   action={
-                    <Button variant="primary" size="sm" onClick={() => onNavigate('/settings')}>
+                    <Button variant="primary" size="sm" onClick={() => onNavigate('/settings/providers')}>
                       去配置供应商
                     </Button>
                   }
@@ -504,6 +504,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
         nodeId={selectedNodeId}
         onClose={() => setSelectedNodeId(null)}
         onBatchTriggered={() => void load()}
+        onDataRefreshed={() => void load()}
       />
     </div>
   );

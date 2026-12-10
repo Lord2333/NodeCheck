@@ -37,6 +37,7 @@ export interface CostCalculatorCardProps {
   initialDualStackNodeRatio?: number;
   initialDualStackPolicy?: DualStackPolicy;
   initialGfwBlockDiagnoseRatio?: number;
+  embedded?: boolean;
   onApplyPreset?: (preset: CostEstimateInput) => void;
 }
 
@@ -51,6 +52,7 @@ export function CostCalculatorCard({
   initialDualStackNodeRatio = 0,
   initialDualStackPolicy = 'dual_both',
   initialGfwBlockDiagnoseRatio = DEFAULT_GFW_BLOCK_DIAGNOSE_RATIO,
+  embedded = false,
   onApplyPreset,
 }: CostCalculatorCardProps) {
   const [nodeCount, setNodeCount] = useState<number>(initialNodeCount);
@@ -259,35 +261,30 @@ export function CostCalculatorCard({
     return Number.isFinite(n) ? n : fallback;
   };
 
-  return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <div className="flex items-center gap-2">
-          <Calculator className="h-4 w-4 text-[#1D4ED8]" />
-          <CardTitle>双维度成本与配额计算器（Cloudflare 配额 × 探针账单）</CardTitle>
-        </div>
-        <div className="flex items-center gap-2">
-          <span
-            data-testid="cf-overall-badge"
-            className={`inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-semibold ${overallMeta.badgeClass}`}
-          >
-            CF 综合状态：{overallMeta.label}
-          </span>
-          <Button variant="primary" size="sm" onClick={handleApplyZeroCostPreset}>
-            <Sparkles className="h-3.5 w-3.5" />
-            一键套用：零成本推荐参数
-          </Button>
-        </div>
-      </CardHeader>
+  const headerActions = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span
+        data-testid="cf-overall-badge"
+        className={`inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-semibold ${overallMeta.badgeClass}`}
+      >
+        CF 综合状态：{overallMeta.label}
+      </span>
+      <Button variant="primary" size="sm" onClick={handleApplyZeroCostPreset}>
+        <Sparkles className="h-3.5 w-3.5" />
+        一键套用：零成本推荐参数
+      </Button>
+    </div>
+  );
 
-      <CardContent className="space-y-5">
-        {presetAppliedNotice ? (
-          <AlertBanner tone="success">
-            已套用零成本推荐参数（Workers Free · 每 2 小时 · quota_saver · 分片 10 · 60s 省队列模式 · 14 天保留）。
-          </AlertBanner>
-        ) : null}
+  const body = (
+    <>
+      {presetAppliedNotice ? (
+        <AlertBanner tone="success">
+          已套用零成本推荐参数（Workers Free · 每 2 小时 · quota_saver · 分片 10 · 60s 省队列模式 · 14 天保留）。
+        </AlertBanner>
+      ) : null}
 
-        {/* Interactive Parameter Grid */}
+      {/* Interactive Parameter Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-6 space-y-4">
             <div className="text-xs font-semibold text-slate-700 border-b border-[#E2E8F0] pb-1.5">
@@ -780,7 +777,34 @@ export function CostCalculatorCard({
             )}
           </div>
         </div>
-      </CardContent>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E2E8F0]">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <Calculator className="h-4 w-4 text-[#1D4ED8]" />
+            <span>调整任意参数即时测算 Cloudflare 免费配额与探针账单</span>
+          </div>
+          {headerActions}
+        </div>
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex-wrap">
+        <div className="flex items-center gap-2">
+          <Calculator className="h-4 w-4 text-[#1D4ED8]" />
+          <CardTitle>双维度成本与配额计算器（Cloudflare 配额 × 探针账单）</CardTitle>
+        </div>
+        {headerActions}
+      </CardHeader>
+      <CardContent className="space-y-5">{body}</CardContent>
     </Card>
   );
 }

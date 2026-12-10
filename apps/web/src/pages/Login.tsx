@@ -1,8 +1,9 @@
+import { APP_VERSION } from '@nodecheck/shared';
 import { Lock, ShieldAlert } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { BrandLogo } from '../components/BrandLogo';
-import { AlertBanner, Button, Card, CardContent, Input } from '../components/ui/primitives';
 import { api, ApiClientError } from '../lib/api';
+import { AlertBanner, Button, Card, CardContent, Input } from '../components/ui/primitives';
 
 export interface LoginPageProps {
   onLoggedIn: () => void;
@@ -80,10 +81,12 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
     <div className="min-h-screen bg-[#F7F8FA] flex flex-col items-center justify-center p-4">
       <div className="w-full max-w-md space-y-5">
         <div className="flex items-center gap-3">
-          <BrandLogo size={40} className="shrink-0 shadow-xs rounded-[10px]" />
+          <BrandLogo size={40} className="shrink-0 shadow-xs rounded-lg" />
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-[#0F172A]">NodeCheck</h1>
-            <p className="text-xs text-slate-500">代理节点可用性与跨境连通性巡检台</p>
+            <p className="text-xs text-slate-500">
+              节点检测平台 · <span className="text-slate-400 tabular-nums">{APP_VERSION}</span>
+            </p>
           </div>
         </div>
 

@@ -1,16 +1,17 @@
-import type {
-  CfPlan,
-  CostEstimateInput,
-  DualStackPolicy,
-  Ipv6Mode,
-  ProbeGroup,
-  ProviderType,
+import {
+  WORKER_DOH_ZERO_CREDITS_NOTE,
+  type CfPlan,
+  type DualStackPolicy,
+  type Ipv6Mode,
+  type ProbeGroup,
+  type ProviderType,
 } from '@nodecheck/shared';
 import {
   Activity,
   Cpu,
   Download,
   Edit2,
+  Globe,
   KeyRound,
   Plus,
   RefreshCw,
@@ -22,7 +23,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CostCalculatorCard } from '../components/CostCalculatorCard';
+import { SystemUpdateCard } from '../components/SystemUpdateCard';
 import {
   AlertBanner,
   Badge,
@@ -46,7 +47,9 @@ import {
   type ProviderAccountItem,
   type RuntimeSettingsDoc,
   type SelfHostedAgentItem,
+  type SystemUpdateCheckData,
 } from '../lib/api';
+import { SETTINGS_SUB_ITEMS, type SettingsSection } from '../lib/settings-sections';
 import {
   COMMON_TIMEZONES,
   formatDateTime,
@@ -54,8 +57,15 @@ import {
   PROVIDER_TYPE_LABELS,
 } from '../lib/utils';
 
+export { SETTINGS_SUB_ITEMS, type SettingsSection };
+
 export interface SettingsPageProps {
+  section?: SettingsSection;
   onPasswordChanged: () => void;
+  updateInfo?: SystemUpdateCheckData | null;
+  updateLoading?: boolean;
+  skipInitialUpdateFetch?: boolean;
+  onUpdateInfoChange?: (info: SystemUpdateCheckData) => void;
 }
 
 const PROVIDER_TYPES: readonly ProviderType[] = [
@@ -145,19 +155,6 @@ function parseManualNodeIds(raw: string): string[] {
   return out;
 }
 
-interface LiveCalculatorDefaults {
-  nodeCount: number;
-  dedupRatio: number;
-  cfPlan?: CfPlan;
-  retentionDays?: number;
-  pollIntervalSec?: number;
-  chunkSize?: number;
-  queueSaverMode?: boolean;
-  dualStackNodeRatio?: number;
-  dualStackPolicy?: DualStackPolicy;
-  gfwBlockDiagnoseRatio?: number;
-}
-
 const DEFAULT_PROV_FORM = {
   providerType: 'globalping' as ProviderType,
   name: '',
@@ -186,15 +183,20 @@ const DEFAULT_AGENT_FORM = {
   enabled: true,
 };
 
-export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
+export function SettingsPage({
+  section = 'providers',
+  onPasswordChanged,
+  updateInfo = null,
+  updateLoading = false,
+  skipInitialUpdateFetch = false,
+  onUpdateInfoChange,
+}: SettingsPageProps) {
   const [runtime, setRuntime] = useState<RuntimeSettingsDoc | null>(null);
   const [costModel, setCostModel] = useState<CostModelSettingsDoc | null>(null);
   const [cfAccess, setCfAccess] = useState<CfAccessSettingsDoc | null>(null);
   const [cfAccessEmailsText, setCfAccessEmailsText] = useState('');
   const [globalAuxPortsText, setGlobalAuxPortsText] = useState('');
   const [mustChangePwd, setMustChangePwd] = useState(false);
-  const [liveCostInput, setLiveCostInput] = useState<LiveCalculatorDefaults | null>(null);
-  const [calculatorHydrated, setCalculatorHydrated] = useState(false);
 
   const [providers, setProviders] = useState<ProviderAccountItem[]>([]);
   const [agentsByProvider, setAgentsByProvider] = useState<Record<string, SelfHostedAgentItem[]>>(
@@ -238,10 +240,9 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [settingsRes, providersRes, costEstRes] = await Promise.all([
+      const [settingsRes, providersRes] = await Promise.all([
         api.settings.get(),
         api.providers.list(),
-        api.settings.costEstimate({ useLiveData: true }).catch(() => null),
       ]);
       setRuntime(settingsRes.runtime);
       setCostModel(settingsRes.cost_model);
@@ -250,34 +251,6 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       setGlobalAuxPortsText((settingsRes.runtime.globalAuxDiagnosticPorts ?? []).join(', '));
       setMustChangePwd(settingsRes.auth.mustChangePassword);
       setProviders(providersRes.items);
-
-      if (costEstRes?.input) {
-        const firstPlan = costEstRes.input.plans?.[0];
-        setLiveCostInput({
-          nodeCount: costEstRes.input.nodeCount,
-          dedupRatio: Math.round((costEstRes.input.dedupRatio ?? 1) * 100) / 100,
-          cfPlan: costEstRes.input.cfPlan ?? settingsRes.cost_model.cfPlan,
-          retentionDays:
-            costEstRes.input.retentionDays ?? settingsRes.runtime.retentionDays.observations,
-          pollIntervalSec:
-            firstPlan?.pollIntervalSec ?? settingsRes.runtime.defaultPollIntervalSec,
-          chunkSize: firstPlan?.chunkSize ?? settingsRes.runtime.defaultChunkSize,
-          queueSaverMode: firstPlan?.queueSaverMode ?? settingsRes.runtime.queueSaverMode,
-          dualStackNodeRatio:
-            costEstRes.input.dualStackNodeRatio !== undefined
-              ? Math.round(costEstRes.input.dualStackNodeRatio * 100) / 100
-              : 0,
-          dualStackPolicy:
-            costEstRes.input.dualStackPolicy ??
-            settingsRes.runtime.defaultDualStackPolicy ??
-            'dual_both',
-          gfwBlockDiagnoseRatio:
-            costEstRes.input.gfwBlockDiagnoseRatio !== undefined
-              ? Math.round(costEstRes.input.gfwBlockDiagnoseRatio * 100) / 100
-              : 0.05,
-        });
-      }
-      setCalculatorHydrated(true);
 
       const selfHostedProviders = providersRes.items.filter((p) => p.providerType === 'self_hosted');
       const agentEntries = await Promise.all(
@@ -299,31 +272,11 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
     void loadAll();
   }, [loadAll]);
 
-  const handleApplyPresetToRuntime = (preset: CostEstimateInput) => {
-    const plan = preset.plans?.[0];
-    setRuntime((prev) =>
-      prev
-        ? {
-            ...prev,
-            defaultPollIntervalSec: plan?.pollIntervalSec ?? 60,
-            defaultMaxPollAttempts: plan?.maxPollAttempts ?? 5,
-            defaultChunkSize: plan?.chunkSize ?? 10,
-            queueSaverMode: plan?.queueSaverMode ?? true,
-            retentionDays: {
-              ...prev.retentionDays,
-              observations: preset.retentionDays ?? 14,
-            },
-          }
-        : prev,
-    );
-    setCostModel((prev) => (prev ? { ...prev, cfPlan: preset.cfPlan ?? 'free' } : prev));
-    setNotice({
-      tone: 'info',
-      text: '已将零成本推荐参数填入下方「全局默认运行参数」，点击「保存运行参数」即可持久化至 D1。',
-    });
-  };
+  useEffect(() => {
+    setNotice(null);
+  }, [section]);
 
-  const handleSaveRuntime = async () => {
+  const handleSaveSettings = async (scope: 'runtime' | 'ipv6' | 'security' = 'runtime') => {
     if (!runtime || !costModel || !cfAccess) return;
     const parsedAux = parseGlobalAuxPortsInput(globalAuxPortsText);
     if (parsedAux.error) {
@@ -355,7 +308,13 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
       setCfAccess(updated.cf_access);
       setCfAccessEmailsText(updated.cf_access.allowedEmails.join(', '));
       setGlobalAuxPortsText((updated.runtime.globalAuxDiagnosticPorts ?? []).join(', '));
-      setNotice({ tone: 'success', text: '全局运行参数、配额模型与数据保留期限已保存。' });
+      const successText =
+        scope === 'ipv6'
+          ? 'IPv6 双栈策略与诊断参数已保存。'
+          : scope === 'security'
+            ? 'Cloudflare Access 访问控制配置已保存。'
+            : '全局运行参数、配额模型与数据保留期限已保存。';
+      setNotice({ tone: 'success', text: successText });
     } catch (err) {
       setNotice({
         tone: 'danger',
@@ -946,51 +905,38 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
     }
   };
 
+  const activeSectionMeta =
+    SETTINGS_SUB_ITEMS.find((item) => item.section === section) ?? SETTINGS_SUB_ITEMS[0]!;
+
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-lg font-semibold text-[#0F172A]">系统设置、配额测算与探针集群</h1>
-        <p className="text-xs text-slate-500 mt-0.5">
-          实时模拟 Cloudflare Free 与探针成本、管理探针源及自建探针、配置保留期限、改密与脱敏备份
-        </p>
+        <h1 className="text-lg font-semibold text-[#0F172A]">{activeSectionMeta.title}</h1>
+        <p className="text-xs text-slate-500 mt-0.5">{activeSectionMeta.description}</p>
       </div>
 
       {notice ? <AlertBanner tone={notice.tone}>{notice.text}</AlertBanner> : null}
 
-      {/* Dual-Dimension Interactive Cost Calculator */}
-      <CostCalculatorCard
-        key={calculatorHydrated ? 'hydrated' : 'initial'}
-        initialNodeCount={liveCostInput?.nodeCount ?? 50}
-        initialDedupRatio={liveCostInput?.dedupRatio ?? 1}
-        initialCfPlan={liveCostInput?.cfPlan ?? costModel?.cfPlan ?? 'free'}
-        initialRetentionDays={liveCostInput?.retentionDays ?? runtime?.retentionDays.observations ?? 14}
-        initialPollIntervalSec={
-          liveCostInput?.pollIntervalSec ?? runtime?.defaultPollIntervalSec ?? 15
-        }
-        initialChunkSize={liveCostInput?.chunkSize ?? runtime?.defaultChunkSize ?? 8}
-        initialQueueSaverMode={liveCostInput?.queueSaverMode ?? runtime?.queueSaverMode ?? false}
-        initialDualStackNodeRatio={liveCostInput?.dualStackNodeRatio ?? 0}
-        initialDualStackPolicy={
-          liveCostInput?.dualStackPolicy ?? runtime?.defaultDualStackPolicy ?? 'dual_both'
-        }
-        initialGfwBlockDiagnoseRatio={liveCostInput?.gfwBlockDiagnoseRatio ?? 0.05}
-        onApplyPreset={handleApplyPresetToRuntime}
-      />
-
-      {/* Global Polling Defaults, Retention Days & Cost Model */}
-      {runtime && costModel && cfAccess ? (
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-slate-500" />
-              <CardTitle>全局默认轮询、分片、数据保留期限与配额阈值</CardTitle>
-            </div>
-            <Button variant="primary" size="sm" onClick={handleSaveRuntime} disabled={savingSettings}>
-              <Save className="h-3.5 w-3.5" />
-              {savingSettings ? '保存中...' : '保存运行参数'}
-            </Button>
-          </CardHeader>
-          <CardContent className="space-y-4">
+      {/* Section: Runtime & Retention */}
+      {section === 'runtime' ? (
+        runtime && costModel && cfAccess ? (
+          <Card>
+            <CardHeader>
+              <div className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-slate-500" />
+                <CardTitle>全局默认轮询、分片、数据保留期限与配额阈值</CardTitle>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleSaveSettings('runtime')}
+                disabled={savingSettings}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingSettings ? '保存中...' : '保存运行参数'}
+              </Button>
+            </CardHeader>
+            <CardContent className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
               <div>
                 <label htmlFor="set-tz" className="block text-xs text-slate-600 mb-1">
@@ -1202,180 +1148,182 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
                 />
               </div>
             </div>
+            </CardContent>
+          </Card>
+        ) : (
+          <div className="py-10 text-center text-xs text-slate-500">正在加载运行参数...</div>
+        )
+      ) : null}
 
-            {/* IPv6 Dual-Stack Policy & GFW Aux Diagnostic Settings */}
-            <div className="pt-3 border-t border-[#E2E8F0] space-y-2.5">
-              <div className="text-xs font-semibold text-slate-700">
-                IPv6 双栈策略与被墙辅助诊断
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="set-dual-stack-policy"
-                    className="block text-xs text-slate-600 mb-1"
-                  >
-                    默认双栈巡检策略
-                  </label>
-                  <Select
-                    id="set-dual-stack-policy"
-                    value={runtime.defaultDualStackPolicy ?? 'dual_both'}
-                    onChange={(e) =>
-                      setRuntime({
-                        ...runtime,
-                        defaultDualStackPolicy: e.target.value as DualStackPolicy,
-                      })
-                    }
-                  >
-                    <option value="dual_both">双栈并行（同时检测 IPv4 与 IPv6）</option>
-                    <option value="prefer_ipv4">优先 IPv4（仅测 IPv4）</option>
-                    <option value="prefer_ipv6">优先 IPv6（仅测 IPv6）</option>
-                  </Select>
+      {/* Section: IPv6 & Diagnosis */}
+      {section === 'ipv6' ? (
+        runtime && costModel && cfAccess ? (
+          <div className="space-y-4">
+            <Card>
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-slate-500" />
+                  <CardTitle>IPv6 双栈策略与被墙辅助诊断</CardTitle>
                 </div>
-                <div>
-                  <label
-                    htmlFor="set-global-aux-ports"
-                    className="block text-xs text-slate-600 mb-1"
-                  >
-                    全局辅助诊断端口（可选，逗号分隔，最多 10 个）
-                  </label>
-                  <Input
-                    id="set-global-aux-ports"
-                    value={globalAuxPortsText}
-                    onChange={(e) => setGlobalAuxPortsText(e.target.value)}
-                    placeholder="例如：22, 80, 443（禁 Ping 时交叉验证 IP 是否被封）"
-                    className="font-mono-code"
-                  />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void handleSaveSettings('ipv6')}
+                  disabled={savingSettings}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingSettings ? '保存中...' : '保存 IPv6 与诊断设置'}
+                </Button>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="set-dual-stack-policy"
+                      className="block text-xs text-slate-600 mb-1"
+                    >
+                      默认双栈巡检策略
+                    </label>
+                    <Select
+                      id="set-dual-stack-policy"
+                      value={runtime.defaultDualStackPolicy ?? 'dual_both'}
+                      onChange={(e) =>
+                        setRuntime({
+                          ...runtime,
+                          defaultDualStackPolicy: e.target.value as DualStackPolicy,
+                        })
+                      }
+                    >
+                      <option value="dual_both">双栈并行（同时检测 IPv4 与 IPv6）</option>
+                      <option value="prefer_ipv4">优先 IPv4（仅测 IPv4）</option>
+                      <option value="prefer_ipv6">优先 IPv6（仅测 IPv6）</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="set-global-aux-ports"
+                      className="block text-xs text-slate-600 mb-1"
+                    >
+                      全局辅助诊断端口（可选，逗号分隔，最多 10 个）
+                    </label>
+                    <Input
+                      id="set-global-aux-ports"
+                      value={globalAuxPortsText}
+                      onChange={(e) => setGlobalAuxPortsText(e.target.value)}
+                      placeholder="例如：22, 80, 443（禁 Ping 时交叉验证 IP 是否被封）"
+                      className="font-mono-code"
+                    />
+                  </div>
                 </div>
-              </div>
-              {providers.length > 0 ? (
+
                 <div>
                   <div className="text-xs text-slate-600 mb-1.5">
                     IPv6 兜底探针供应商（当主探针不支持 IPv6 时自动回退，可选多选）
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {providers.map((prov) => {
-                      const currentIds = runtime.ipv6FallbackProviderIds ?? [];
-                      const checked = currentIds.includes(prov.id);
-                      return (
-                        <label
-                          key={prov.id}
-                          className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs cursor-pointer ${
-                            checked
-                              ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
-                              : 'border-[#E2E8F0] bg-white text-slate-600 hover:bg-slate-50'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              const nextIds = checked
-                                ? currentIds.filter((id) => id !== prov.id)
-                                : [...currentIds, prov.id];
-                              setRuntime({
-                                ...runtime,
-                                ipv6FallbackProviderIds: nextIds,
-                              });
-                            }}
-                            className="h-3.5 w-3.5 accent-[#1D4ED8]"
-                          />
-                          <span>
-                            {prov.name} ({PROVIDER_TYPE_LABELS[prov.providerType] ?? prov.providerType})
-                          </span>
-                        </label>
-                      );
-                    })}
+                  {providers.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {providers.map((prov) => {
+                        const currentIds = runtime.ipv6FallbackProviderIds ?? [];
+                        const checked = currentIds.includes(prov.id);
+                        return (
+                          <label
+                            key={prov.id}
+                            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs cursor-pointer ${
+                              checked
+                                ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                                : 'border-[#E2E8F0] bg-white text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const nextIds = checked
+                                  ? currentIds.filter((id) => id !== prov.id)
+                                  : [...currentIds, prov.id];
+                                setRuntime({
+                                  ...runtime,
+                                  ipv6FallbackProviderIds: nextIds,
+                                });
+                              }}
+                              className="h-3.5 w-3.5 accent-[#1D4ED8]"
+                            />
+                            <span>
+                              {prov.name} ({PROVIDER_TYPE_LABELS[prov.providerType] ?? prov.providerType})
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-400">
+                      尚未配置探针供应商，可先在「探针与集群」中添加探针后再指定 IPv6 备用回退源。
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-slate-500" />
+                  <CardTitle>Worker DoH 解析与协议识别信息</CardTitle>
+                </div>
+                <Badge tone="emerald">0 第三方拨测额度</Badge>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs text-slate-600">
+                <p className="leading-5">{WORKER_DOH_ZERO_CREDITS_NOTE}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="rounded-md border border-[#E2E8F0] bg-slate-50/70 p-3 space-y-1">
+                    <div className="text-[11px] font-medium text-slate-500">当前 DoH 解析端点</div>
+                    <div className="space-y-1 font-mono-code text-[11px] text-[#0F172A]">
+                      {(
+                        runtime.dohEndpoints && runtime.dohEndpoints.length > 0
+                          ? runtime.dohEndpoints
+                          : [
+                              'https://cloudflare-dns.com/dns-query',
+                              'https://dns.alidns.com/resolve',
+                            ]
+                      ).map((endpoint) => (
+                        <div key={endpoint} className="truncate">
+                          {endpoint}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-[#E2E8F0] bg-slate-50/70 p-3 space-y-1">
+                    <div className="text-[11px] font-medium text-slate-500">DNS 缓存默认 TTL</div>
+                    <div className="text-sm font-semibold text-[#0F172A] tabular-nums">
+                      {runtime.dnsCacheDefaultTtlSec ?? 3600} 秒
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      可在「节点与订阅」页面随时触发单节点或批量 DoH 协议刷新。
+                    </div>
                   </div>
                 </div>
-              ) : null}
-            </div>
-
-            {/* Cloudflare Access (Zero Trust) three-state toggle */}
-            <div className="pt-3 border-t border-[#E2E8F0] space-y-2.5">
-              <div className="text-xs font-semibold text-slate-700">
-                Cloudflare Access 鉴权模式（JWT JWKS 校验）
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label htmlFor="cf-access-mode" className="block text-xs text-slate-600 mb-1">
-                    模式
-                  </label>
-                  <Select
-                    id="cf-access-mode"
-                    value={cfAccess.mode}
-                    onChange={(e) =>
-                      setCfAccess({
-                        ...cfAccess,
-                        mode: e.target.value as CfAccessSettingsDoc['mode'],
-                      })
-                    }
-                  >
-                    <option value="off">关闭（仅本地管理员密码）</option>
-                    <option value="dual_layer">双层验证（Access JWT + 本地密码）</option>
-                    <option value="sso_bypass">SSO 直通（JWT + 邮箱白名单）</option>
-                  </Select>
-                </div>
-                <div>
-                  <label htmlFor="cf-access-domain" className="block text-xs text-slate-600 mb-1">
-                    Team Domain
-                  </label>
-                  <Input
-                    id="cf-access-domain"
-                    value={cfAccess.teamDomain ?? ''}
-                    disabled={cfAccess.mode === 'off'}
-                    onChange={(e) =>
-                      setCfAccess({ ...cfAccess, teamDomain: e.target.value || null })
-                    }
-                    placeholder="yourteam.cloudflareaccess.com"
-                    className="font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cf-access-aud" className="block text-xs text-slate-600 mb-1">
-                    Application AUD
-                  </label>
-                  <Input
-                    id="cf-access-aud"
-                    value={cfAccess.aud ?? ''}
-                    disabled={cfAccess.mode === 'off'}
-                    onChange={(e) => setCfAccess({ ...cfAccess, aud: e.target.value || null })}
-                    placeholder="64 位十六进制 AUD Tag"
-                    className="font-mono-code"
-                  />
-                </div>
-              </div>
-              {cfAccess.mode !== 'off' ? (
-                <div>
-                  <label htmlFor="cf-access-emails" className="block text-xs text-slate-600 mb-1">
-                    允许登录的邮箱白名单（逗号分隔）
-                  </label>
-                  <Input
-                    id="cf-access-emails"
-                    value={cfAccessEmailsText}
-                    onChange={(e) => setCfAccessEmailsText(e.target.value)}
-                    placeholder="admin@example.com, ops@example.com"
-                    className="font-mono-code"
-                  />
-                </div>
-              ) : null}
-            </div>
-          </CardContent>
-        </Card>
+              </CardContent>
+            </Card>
+          </div>
+        ) : (
+          <div className="py-10 text-center text-xs text-slate-500">正在加载 IPv6 与诊断配置...</div>
+        )
       ) : null}
 
-      {/* Providers & Self-Hosted Agents Management */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-slate-500" />
-            <CardTitle>探针供应商与自建探针集群管理</CardTitle>
-          </div>
-          <Button variant="primary" size="sm" onClick={openCreateProvider}>
-            <Plus className="h-3.5 w-3.5" />
-            添加探针供应商
-          </Button>
-        </CardHeader>
-        <CardContent className="space-y-3">
+      {/* Section: Providers & Self-Hosted Agents Management */}
+      {section === 'providers' ? (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <Cpu className="h-4 w-4 text-slate-500" />
+              <CardTitle>探针供应商与自建探针集群管理</CardTitle>
+            </div>
+            <Button variant="primary" size="sm" onClick={openCreateProvider}>
+              <Plus className="h-3.5 w-3.5" />
+              添加探针供应商
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3">
           {providers.length === 0 ? (
             <EmptyState
               title="暂无探针供应商"
@@ -1575,72 +1523,174 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
               );
             })
           )}
-        </CardContent>
-      </Card>
-
-      {/* Security: Password Change & Backup Export/Import */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-slate-500" />
-              <CardTitle>修改管理员密码</CardTitle>
-            </div>
-            {mustChangePwd ? <Badge tone="amber">建议立即修改初始密码</Badge> : null}
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <p className="text-xs text-slate-500">
-              使用 PBKDF2-SHA256（100,000 次迭代）存储哈希；改密成功后将立即吊销所有已登录会话并重新登录。
-            </p>
-            <div>
-              <label htmlFor="pwd-current" className="block text-xs font-medium text-slate-700 mb-1">
-                当前密码
-              </label>
-              <Input
-                id="pwd-current"
-                type="password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                autoComplete="current-password"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label htmlFor="pwd-new" className="block text-xs font-medium text-slate-700 mb-1">
-                  新密码（至少 8 位）
-                </label>
-                <Input
-                  id="pwd-new"
-                  type="password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  autoComplete="new-password"
-                />
-              </div>
-              <div>
-                <label htmlFor="pwd-confirm" className="block text-xs font-medium text-slate-700 mb-1">
-                  确认新密码
-                </label>
-                <Input
-                  id="pwd-confirm"
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  autoComplete="new-password"
-                />
-              </div>
-            </div>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={changingPwd || !currentPassword || newPassword.length < 8}
-              onClick={handleChangePassword}
-            >
-              {changingPwd ? '更新中...' : '更新密码并注销旧会话'}
-            </Button>
           </CardContent>
         </Card>
+      ) : null}
 
+      {/* Section: Security & Access */}
+      {section === 'security' ? (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader>
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-slate-500" />
+                <CardTitle>修改管理员密码</CardTitle>
+              </div>
+              {mustChangePwd ? <Badge tone="amber">建议立即修改初始密码</Badge> : null}
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-xs text-slate-500">
+                使用 PBKDF2-SHA256（100,000 次迭代）存储哈希；改密成功后将立即吊销所有已登录会话并重新登录。
+              </p>
+              <div>
+                <label htmlFor="pwd-current" className="block text-xs font-medium text-slate-700 mb-1">
+                  当前密码
+                </label>
+                <Input
+                  id="pwd-current"
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  autoComplete="current-password"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="pwd-new" className="block text-xs font-medium text-slate-700 mb-1">
+                    新密码（至少 8 位）
+                  </label>
+                  <Input
+                    id="pwd-new"
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="pwd-confirm" className="block text-xs font-medium text-slate-700 mb-1">
+                    确认新密码
+                  </label>
+                  <Input
+                    id="pwd-confirm"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={changingPwd || !currentPassword || newPassword.length < 8}
+                onClick={handleChangePassword}
+              >
+                {changingPwd ? '更新中...' : '更新密码并注销旧会话'}
+              </Button>
+            </CardContent>
+          </Card>
+
+          {runtime && costModel && cfAccess ? (
+            <Card>
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <Shield className="h-4 w-4 text-slate-500" />
+                  <CardTitle>Cloudflare Access 鉴权模式（JWT JWKS 校验）</CardTitle>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void handleSaveSettings('security')}
+                  disabled={savingSettings}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingSettings ? '保存中...' : '保存访问控制'}
+                </Button>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label htmlFor="cf-access-mode" className="block text-xs text-slate-600 mb-1">
+                      模式
+                    </label>
+                    <Select
+                      id="cf-access-mode"
+                      value={cfAccess.mode}
+                      onChange={(e) =>
+                        setCfAccess({
+                          ...cfAccess,
+                          mode: e.target.value as CfAccessSettingsDoc['mode'],
+                        })
+                      }
+                    >
+                      <option value="off">关闭（仅本地管理员密码）</option>
+                      <option value="dual_layer">双层验证（Access JWT + 本地密码）</option>
+                      <option value="sso_bypass">SSO 直通（JWT + 邮箱白名单）</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label htmlFor="cf-access-domain" className="block text-xs text-slate-600 mb-1">
+                      Team Domain
+                    </label>
+                    <Input
+                      id="cf-access-domain"
+                      value={cfAccess.teamDomain ?? ''}
+                      disabled={cfAccess.mode === 'off'}
+                      onChange={(e) =>
+                        setCfAccess({ ...cfAccess, teamDomain: e.target.value || null })
+                      }
+                      placeholder="yourteam.cloudflareaccess.com"
+                      className="font-mono-code"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cf-access-aud" className="block text-xs text-slate-600 mb-1">
+                      Application AUD
+                    </label>
+                    <Input
+                      id="cf-access-aud"
+                      value={cfAccess.aud ?? ''}
+                      disabled={cfAccess.mode === 'off'}
+                      onChange={(e) => setCfAccess({ ...cfAccess, aud: e.target.value || null })}
+                      placeholder="64 位十六进制 AUD Tag"
+                      className="font-mono-code"
+                    />
+                  </div>
+                </div>
+                {cfAccess.mode !== 'off' ? (
+                  <div>
+                    <label htmlFor="cf-access-emails" className="block text-xs text-slate-600 mb-1">
+                      允许登录的邮箱白名单（逗号分隔）
+                    </label>
+                    <Input
+                      id="cf-access-emails"
+                      value={cfAccessEmailsText}
+                      onChange={(e) => setCfAccessEmailsText(e.target.value)}
+                      placeholder="admin@example.com, ops@example.com"
+                      className="font-mono-code"
+                    />
+                  </div>
+                ) : null}
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="py-6 text-center text-xs text-slate-500">
+              正在加载 Cloudflare Access 配置...
+            </div>
+          )}
+
+          <SystemUpdateCard
+            updateInfo={updateInfo}
+            updateLoading={updateLoading}
+            skipInitialFetch={skipInitialUpdateFetch}
+            onUpdateInfoChange={onUpdateInfoChange}
+          />
+        </div>
+      ) : null}
+
+      {/* Section: Backup & Restore */}
+      {section === 'backup' ? (
         <Card>
           <CardHeader>
             <div className="flex items-center gap-2">
@@ -1677,7 +1727,7 @@ export function SettingsPage({ onPasswordChanged }: SettingsPageProps) {
             </div>
           </CardContent>
         </Card>
-      </div>
+      ) : null}
 
       {/* Create / Edit Provider Modal */}
       <Modal

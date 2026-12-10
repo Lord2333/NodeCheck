@@ -1,4 +1,10 @@
-import { ZERO_COST_RECOMMENDED_PRESET } from '@nodecheck/shared';
+import {
+  APP_VERSION,
+  PollingConfigSchema,
+  StagesConfigSchema,
+  ThresholdsSchema,
+  ZERO_COST_RECOMMENDED_PRESET,
+} from '@nodecheck/shared';
 import { SELF } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { eq } from 'drizzle-orm';
@@ -30,7 +36,10 @@ import {
   selfHostedAgents,
 } from '../src/db/schema';
 import worker from '../src/index';
+import type { ProbeProviderAdapter } from '../src/providers/types';
+import { handleCheckQueueBatch, type QueuePayload } from '../src/queue/consumer';
 import { enqueueDnsRefreshChunks } from '../src/queue/handlers';
+import { triggerManualBatch } from '../src/scheduler/tick';
 import { encryptSecret, sha256Hex } from '../src/security/crypto';
 import { applyInitialMigration } from './helpers/migrate';
 
@@ -2074,31 +2083,79 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       expect(quietOnly.json.data?.items.map((x) => x.id)).toEqual(['nl_qh']);
     });
 
-    it('I4: GET /api/v1/nodes/:id returns fresh manual check-now observations while keeping scheduled currentState unpolluted', async () => {
+    it('I4: GET /api/v1/nodes/:id reconciles newer manual check-now summary into currentState while keeping planStates untouched and preserving multi-plan scheduled rollup', async () => {
       const db = createDb(env.DB);
       const login = await loginAsAdmin();
       const cookie = login.cookiePair;
       const t0 = Date.now() - 60_000;
       const tManual = t0 + 30_000;
 
-      await db.insert(nodes).values({
-        id: 'node_i4',
-        name: 'I4 Manual Obs Node',
-        host: '203.0.113.44',
-        port: 443,
-        endpointKey: '203.0.113.44:443',
-        identityKey: '203.0.113.44:443||tcp',
-        transportFamily: 'tcp',
-        probeCapability: 'tcp_supported',
-        sourceType: 'manual',
-        createdAt: t0,
-        updatedAt: t0,
-      });
+      await db.insert(nodes).values([
+        {
+          id: 'node_i4',
+          name: 'I4 Manual Obs Node',
+          host: '203.0.113.44',
+          port: 443,
+          endpointKey: '203.0.113.44:443',
+          identityKey: '203.0.113.44:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          sourceType: 'manual',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+        {
+          id: 'node_i4_multi',
+          name: 'I4 Multi-Plan Node',
+          host: '203.0.113.45',
+          port: 443,
+          endpointKey: '203.0.113.45:443',
+          identityKey: '203.0.113.45:443||tcp',
+          transportFamily: 'tcp',
+          probeCapability: 'tcp_supported',
+          sourceType: 'manual',
+          createdAt: t0,
+          updatedAt: t0,
+        },
+      ]);
+
+      await db.insert(checkPlans).values([
+        {
+          id: 'plan_i4_a',
+          name: 'I4 Plan A',
+          enabled: 1,
+          targetSelectorJson: JSON.stringify({ mode: 'all' }),
+          cronExpr: '0 * * * *',
+          timezone: 'UTC',
+          checkStrategy: 'full',
+          stagesConfigJson: JSON.stringify({ primary: [], review: [] }),
+          pollingConfigJson: JSON.stringify({}),
+          thresholdsJson: JSON.stringify({}),
+          createdAt: t0 - 10_000,
+          updatedAt: t0 - 10_000,
+        },
+        {
+          id: 'plan_i4_b',
+          name: 'I4 Plan B',
+          enabled: 1,
+          targetSelectorJson: JSON.stringify({ mode: 'all' }),
+          cronExpr: '0 * * * *',
+          timezone: 'UTC',
+          checkStrategy: 'full',
+          stagesConfigJson: JSON.stringify({ primary: [], review: [] }),
+          pollingConfigJson: JSON.stringify({}),
+          thresholdsJson: JSON.stringify({}),
+          createdAt: t0 - 10_000,
+          updatedAt: t0 - 10_000,
+        },
+      ]);
 
       await db.insert(checkBatches).values([
         {
           id: 'batch_i4_sched',
-          triggerType: 'scheduled',
+          planId: 'plan_i4_a',
+          triggerType: 'schedule',
+          mutateHysteresis: 1,
           scheduledForUtc: t0,
           status: 'completed',
           ruleVersion: 'v1',
@@ -2112,10 +2169,28 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         },
         {
           id: 'batch_i4_manual',
+          planId: 'plan_i4_a',
           triggerType: 'manual_node',
+          mutateHysteresis: 0,
           scheduledForUtc: tManual,
           status: 'completed',
-          ruleVersion: 'v1',
+          ruleVersion: 'v2.0',
+          snapshotJson: '{}',
+          totalTasks: 1,
+          completedTasks: 1,
+          failedTasks: 0,
+          deadlineAt: tManual + 180_000,
+          startedAt: tManual,
+          finishedAt: tManual + 1000,
+        },
+        {
+          id: 'batch_i4_sched_b',
+          planId: 'plan_i4_b',
+          triggerType: 'schedule',
+          mutateHysteresis: 1,
+          scheduledForUtc: tManual,
+          status: 'completed',
+          ruleVersion: 'v2.0',
           snapshotJson: '{}',
           totalTasks: 1,
           completedTasks: 1,
@@ -2126,19 +2201,46 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         },
       ]);
 
-      await db.insert(nodeCurrentStates).values({
+      // Legacy pre-patch state: node_current_states still holds older scheduled result
+      await db.insert(nodePlanStates).values({
         nodeId: 'node_i4',
+        planId: 'plan_i4_a',
         status: 'endpoint_unreachable',
+        rawCandidateStatus: 'endpoint_unreachable',
+        consecutiveAbnormalRounds: 2,
+        consecutiveHealthyRounds: 0,
         lastBatchId: 'batch_i4_sched',
         lastCheckedAt: t0,
-        ruleVersion: 'v1',
-        explanationText: 'Scheduled check failed',
       });
+      await db.insert(nodeCurrentStates).values([
+        {
+          nodeId: 'node_i4',
+          status: 'endpoint_unreachable',
+          sourcePlanId: 'plan_i4_a',
+          lastBatchId: 'batch_i4_sched',
+          lastCheckedAt: t0,
+          ruleVersion: 'v1',
+          explanationText: 'Scheduled check failed',
+        },
+        {
+          // Multi-plan node: plan_i4_a rolled up as worst-case gfw_blocked at t0,
+          // even though plan_i4_b later reported healthy at tManual
+          nodeId: 'node_i4_multi',
+          status: 'gfw_blocked',
+          gfwBlockScope: 'ip_blocked',
+          sourcePlanId: 'plan_i4_a',
+          lastBatchId: 'batch_i4_sched',
+          lastCheckedAt: t0,
+          ruleVersion: 'v2.0',
+          explanationText: 'Plan A detected IP block',
+        },
+      ]);
 
       await db.insert(nodeBatchSummaries).values([
         {
           id: 'nbs_i4_sched',
           batchId: 'batch_i4_sched',
+          planId: 'plan_i4_a',
           nodeId: 'node_i4',
           status: 'endpoint_unreachable',
           ruleVersion: 'v1',
@@ -2148,10 +2250,23 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         {
           id: 'nbs_i4_manual',
           batchId: 'batch_i4_manual',
+          planId: 'plan_i4_a',
           nodeId: 'node_i4',
+          status: 'gfw_blocked',
+          gfwBlockScope: 'port_blocked',
+          remediationHint: '端口被墙，请更换端口',
+          ruleVersion: 'v2.0',
+          explanationText: 'Manual check-now detected GFW block',
+          createdAt: tManual,
+        },
+        {
+          id: 'nbs_i4_multi_sched_b',
+          batchId: 'batch_i4_sched_b',
+          planId: 'plan_i4_b',
+          nodeId: 'node_i4_multi',
           status: 'healthy',
-          ruleVersion: 'v1',
-          explanationText: 'Manual check-now succeeded',
+          ruleVersion: 'v2.0',
+          explanationText: 'Plan B healthy',
           createdAt: tManual,
         },
       ]);
@@ -2181,22 +2296,41 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
           checkType: 'tcping',
           probeCode: 'gp_fresh_manual',
           probeGroup: 'cn_ct',
-          success: 1,
-          rttAvgMs: 19,
-          errorClass: 'none',
+          success: 0,
+          errorClass: 'target_unreachable',
           observedAt: tManual,
         },
       ]);
 
       const detail = await apiJson<{
-        currentState: { status: string; lastBatchId: string } | null;
+        currentState: {
+          status: string;
+          gfwBlockScope: string;
+          remediationHint: string | null;
+          lastBatchId: string;
+          lastCheckedAt: number | null;
+          explanationText: string | null;
+        } | null;
+        planStates: Array<{ planId: string; status: string; consecutiveAbnormalRounds: number }>;
         latestObservations: Array<{ id: string; batchId: string; probeCode: string }>;
       }>('/api/v1/nodes/node_i4', { cookie });
 
       expect(detail.res.status).toBe(200);
-      // Scheduled currentState remains unpolluted
-      expect(detail.json.data?.currentState?.status).toBe('endpoint_unreachable');
-      expect(detail.json.data?.currentState?.lastBatchId).toBe('batch_i4_sched');
+      // Top currentState MUST reconcile with the newer manual summary so header & history match!
+      expect(detail.json.data?.currentState?.status).toBe('gfw_blocked');
+      expect(detail.json.data?.currentState?.gfwBlockScope).toBe('port_blocked');
+      expect(detail.json.data?.currentState?.remediationHint).toBe('端口被墙，请更换端口');
+      expect(detail.json.data?.currentState?.lastBatchId).toBe('batch_i4_manual');
+      expect(detail.json.data?.currentState?.lastCheckedAt).toBe(tManual);
+      expect(detail.json.data?.currentState?.explanationText).toBe(
+        'Manual check-now detected GFW block',
+      );
+      // Plan hysteresis state stays completely isolated!
+      expect(detail.json.data?.planStates[0]).toMatchObject({
+        planId: 'plan_i4_a',
+        status: 'endpoint_unreachable',
+        consecutiveAbnormalRounds: 2,
+      });
       // Latest observations come from the newer manual check-now batch!
       expect(detail.json.data?.latestObservations).toHaveLength(1);
       expect(detail.json.data?.latestObservations[0]).toMatchObject({
@@ -2204,6 +2338,15 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
         batchId: 'batch_i4_manual',
         probeCode: 'gp_fresh_manual',
       });
+
+      // Multi-plan safety: scheduled summary from healthy plan B MUST NOT override rolled-up gfw_blocked from plan A!
+      const multiDetail = await apiJson<{
+        currentState: { status: string; lastBatchId: string; sourcePlanId: string | null } | null;
+      }>('/api/v1/nodes/node_i4_multi', { cookie });
+      expect(multiDetail.res.status).toBe(200);
+      expect(multiDetail.json.data?.currentState?.status).toBe('gfw_blocked');
+      expect(multiDetail.json.data?.currentState?.lastBatchId).toBe('batch_i4_sched');
+      expect(multiDetail.json.data?.currentState?.sourcePlanId).toBe('plan_i4_a');
     });
 
     it('I8a & I8d: rejects over-nested config depth, trims cf_access allowedEmails, and atomically revokes sessions on password change', async () => {
@@ -3776,6 +3919,309 @@ describe('Task 10: Hono + Zod REST API, session auth, rate limit, CSRF, secret m
       expect(histIndet.res.status).toBe(200);
       expect(histIndet.json.data?.summaries[0]?.gfwBlockScope).toBe('none');
       expect(histIndet.json.data?.summaries[0]?.remediationHint).toBeNull();
+    });
+
+    it('manual_node check updates Dashboard summary, Nodes list, and Node detail consistently for plan-owned nodes without mutating plan hysteresis', async () => {
+      const db = createDb(env.DB);
+      const login = await loginAsAdmin();
+      const cookie = login.cookiePair;
+      const t0 = Date.UTC(2026, 11, 10, 3, 34, 4);
+      const tOld = t0 - 3 * 3600 * 1000;
+
+      await db.insert(providerAccounts).values({
+        id: 'prov_manual_vis',
+        providerType: 'globalping',
+        name: 'Globalping Manual Vis',
+        enabled: 1,
+        priority: 10,
+        configJson: '{}',
+        capabilitiesJson: '{}',
+        createdAt: tOld,
+        updatedAt: tOld,
+      });
+
+      await db.insert(nodes).values({
+        id: 'n_dmit_lax',
+        name: 'us DMIT_LAX_Reality',
+        host: '154.17.2.3',
+        port: 443,
+        endpointKey: '154.17.2.3:443',
+        identityKey: '154.17.2.3:443||tcp',
+        transportFamily: 'tcp',
+        probeCapability: 'tcp_supported',
+        sourceType: 'manual',
+        sourceStatus: 'active',
+        enabled: 1,
+        detectedIpProtocol: 'ipv4',
+        ipProtocolSource: 'literal_ip',
+        createdAt: tOld,
+        updatedAt: tOld,
+      });
+
+      await db.insert(checkPlans).values({
+        id: 'plan_sched_vis',
+        name: 'Hourly Scheduled Plan',
+        enabled: 1,
+        targetSelectorJson: JSON.stringify({ mode: 'all' }),
+        cronExpr: '0 * * * *',
+        timezone: 'Asia/Shanghai',
+        checkStrategy: 'full',
+        enabledCheckTypesJson: JSON.stringify(['tcping']),
+        stagesConfigJson: JSON.stringify(
+          StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_manual_vis',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        ),
+        pollingConfigJson: JSON.stringify(PollingConfigSchema.parse({})),
+        thresholdsJson: JSON.stringify(ThresholdsSchema.parse({ failConfirmRounds: 2, minValidProbes: 1 })),
+        createdAt: tOld,
+        updatedAt: tOld,
+      });
+
+      // Previous scheduled check recorded endpoint_unreachable 3 hours ago
+      await db.insert(nodePlanStates).values({
+        nodeId: 'n_dmit_lax',
+        planId: 'plan_sched_vis',
+        status: 'endpoint_unreachable',
+        rawCandidateStatus: 'endpoint_unreachable',
+        consecutiveAbnormalRounds: 2,
+        consecutiveHealthyRounds: 0,
+        lastBatchId: 'batch_sched_old',
+        lastCheckedAt: tOld,
+        lastValidCheckAt: tOld,
+        lastStatusChangedAt: tOld,
+        ruleVersion: 'v2.0',
+        explanationText: '3小时前定时巡检：端点连接失败',
+      });
+      await db.insert(nodeCurrentStates).values({
+        nodeId: 'n_dmit_lax',
+        status: 'endpoint_unreachable',
+        sourcePlanId: 'plan_sched_vis',
+        lastBatchId: 'batch_sched_old',
+        lastCheckedAt: tOld,
+        lastValidCheckAt: tOld,
+        lastStatusChangedAt: tOld,
+        ruleVersion: 'v2.0',
+        explanationText: '3小时前定时巡检：端点连接失败',
+      });
+
+      // Trigger manual probe (mutateHysteresis=false) that detects GFW block (CN 0%, overseas 100%)
+      const sent: QueuePayload[] = [];
+      const spyQueue = {
+        async send(body: unknown): Promise<void> {
+          sent.push(body as QueuePayload);
+        },
+        async sendBatch(messages: Iterable<{ body: unknown }>): Promise<void> {
+          for (const m of messages) sent.push(m.body as QueuePayload);
+        },
+      } as unknown as Queue;
+      const testEnv = { ...env, CHECK_QUEUE: spyQueue } as Cloudflare.Env;
+
+      const manualRes = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_dmit_lax'],
+          mutateHysteresis: false,
+          sendNotifications: false,
+          enabledCheckTypes: ['tcping'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_manual_vis',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'cn_cu', 'cn_cm', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 },
+      );
+
+      const gfwAdapter: Partial<ProbeProviderAdapter> = {
+        submitCheck: async () => ({
+          mode: 'sync',
+          immediateObservations: [
+            { probeCode: 'cn-ct-1', probeGroup: 'cn_ct', ipVersion: 4, success: false, errorClass: 'target_unreachable' },
+            { probeCode: 'cn-cu-1', probeGroup: 'cn_cu', ipVersion: 4, success: false, errorClass: 'target_unreachable' },
+            { probeCode: 'cn-cm-1', probeGroup: 'cn_cm', ipVersion: 4, success: false, errorClass: 'target_unreachable' },
+            { probeCode: 'os-1', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 78.8, errorClass: 'none' },
+          ],
+        }),
+      };
+
+      let guard = 0;
+      while (sent.length > 0 && guard < 15) {
+        guard++;
+        const payload = sent.shift()!;
+        const batch = {
+          queue: 'nodecheck-jobs',
+          messages: [
+            {
+              id: `msg_${guard}`,
+              timestamp: new Date(t0),
+              body: payload,
+              attempts: 1,
+              ack: () => {},
+              retry: () => {},
+            },
+          ],
+          ackAll: () => {},
+          retryAll: () => {},
+        } as unknown as MessageBatch<QueuePayload>;
+        await handleCheckQueueBatch(batch, testEnv, { adapterOverride: gfwAdapter, nowMs: t0 });
+      }
+
+      // 1) Dashboard summary MUST reflect gfw_blocked (not old endpoint_unreachable)!
+      const dashRes = await apiJson<{
+        nodeCounts: { byStatus: Record<string, number> };
+        abnormalNodes: Array<{ nodeId: string; status: string; lastCheckedAt: number | null; lastBatchId: string | null }>;
+        nodeLatencyMatrix: Array<{ nodeId: string; status: string; lastCheckedAt: number | null }>;
+      }>('/api/v1/dashboard/summary', { cookie });
+      expect(dashRes.res.status).toBe(200);
+      expect(dashRes.json.data?.nodeCounts.byStatus.gfw_blocked).toBe(1);
+      expect(dashRes.json.data?.nodeCounts.byStatus.endpoint_unreachable).toBe(0);
+      expect(dashRes.json.data?.abnormalNodes[0]).toMatchObject({
+        nodeId: 'n_dmit_lax',
+        status: 'gfw_blocked',
+        lastCheckedAt: t0,
+        lastBatchId: manualRes.batchId,
+      });
+      expect(dashRes.json.data?.nodeLatencyMatrix[0]).toMatchObject({
+        nodeId: 'n_dmit_lax',
+        status: 'gfw_blocked',
+        lastCheckedAt: t0,
+      });
+
+      // 2) Nodes list MUST reflect gfw_blocked & t0!
+      const nodesRes = await apiJson<{
+        items: Array<{
+          id: string;
+          currentState: { status: string; lastCheckedAt: number | null; lastBatchId: string | null } | null;
+        }>;
+      }>('/api/v1/nodes', { cookie });
+      expect(nodesRes.res.status).toBe(200);
+      expect(nodesRes.json.data?.items[0]?.currentState).toMatchObject({
+        status: 'gfw_blocked',
+        lastCheckedAt: t0,
+        lastBatchId: manualRes.batchId,
+      });
+
+      // 3) Node detail MUST reflect gfw_blocked at the top header AND keep planStates isolated!
+      const detailRes = await apiJson<{
+        currentState: { status: string; lastCheckedAt: number | null; lastBatchId: string | null } | null;
+        planStates: Array<{ planId: string; status: string; consecutiveAbnormalRounds: number }>;
+      }>('/api/v1/nodes/n_dmit_lax', { cookie });
+      expect(detailRes.res.status).toBe(200);
+      expect(detailRes.json.data?.currentState).toMatchObject({
+        status: 'gfw_blocked',
+        lastCheckedAt: t0,
+        lastBatchId: manualRes.batchId,
+      });
+      expect(detailRes.json.data?.planStates[0]).toMatchObject({
+        planId: 'plan_sched_vis',
+        status: 'endpoint_unreachable',
+        consecutiveAbnormalRounds: 2,
+      });
+    });
+
+    it('GET and POST /api/v1/settings/update-check proxy GitHub version checks with 6h D1 caching and CSRF protection', async () => {
+      const login = await loginAsAdmin();
+      const cookie = login.cookiePair;
+      let upstreamCalls = 0;
+      const origFetch = globalThis.fetch;
+
+      globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+        const url = String(input);
+        if (url === 'https://api.github.com/repos/Lord2333/NodeCheck/releases/latest') {
+          upstreamCalls += 1;
+          return new Response(
+            JSON.stringify({
+              tag_name: upstreamCalls === 1 ? 'v9.1.0' : 'v9.2.0',
+              name: upstreamCalls === 1 ? 'V9.1.0' : 'V9.2.0',
+              html_url: 'https://github.com/Lord2333/NodeCheck/releases/tag/v9.1.0',
+              body: 'Release highlights',
+              published_at: '2026-12-10T04:00:00Z',
+              draft: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      try {
+        // First GET fetches live and caches in D1
+        const first = await apiJson<{
+          currentVersion: string;
+          latestVersion: string | null;
+          hasUpdate: boolean;
+          source: string | null;
+          cached: boolean;
+          error: string | null;
+        }>('/api/v1/settings/update-check', { cookie });
+        expect(first.res.status).toBe(200);
+        expect(first.json.data).toMatchObject({
+          currentVersion: APP_VERSION,
+          latestVersion: 'V9.1.0',
+          hasUpdate: true,
+          source: 'github_release',
+          cached: false,
+          error: null,
+        });
+        expect(upstreamCalls).toBe(1);
+
+        // Second GET serves fresh D1 cache without hitting GitHub
+        const second = await apiJson<{
+          latestVersion: string | null;
+          hasUpdate: boolean;
+          cached: boolean;
+        }>('/api/v1/settings/update-check', { cookie });
+        expect(second.res.status).toBe(200);
+        expect(second.json.data).toMatchObject({
+          latestVersion: 'V9.1.0',
+          hasUpdate: true,
+          cached: true,
+        });
+        expect(upstreamCalls).toBe(1);
+
+        // POST without CSRF header MUST be rejected (403)
+        const noCsrf = await apiJson('/api/v1/settings/update-check', {
+          method: 'POST',
+          cookie,
+          csrf: false,
+        });
+        expect(noCsrf.res.status).toBe(403);
+
+        // POST with CSRF forces fresh upstream check
+        const forced = await apiJson<{
+          latestVersion: string | null;
+          hasUpdate: boolean;
+          cached: boolean;
+        }>('/api/v1/settings/update-check', {
+          method: 'POST',
+          cookie,
+        });
+        expect(forced.res.status).toBe(200);
+        expect(forced.json.data).toMatchObject({
+          latestVersion: 'V9.2.0',
+          hasUpdate: true,
+          cached: false,
+        });
+        expect(upstreamCalls).toBe(2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     });
   });
 });

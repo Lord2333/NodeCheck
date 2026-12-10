@@ -272,8 +272,8 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
     expect(within(polDialog).getByText('请填写通知策略名称。')).toBeInTheDocument();
   });
 
-  // Critical #2 + Important #3 + Important #4 + Important #1 (Settings modals)
-  it('supports CF Access multi-email typing, live costEstimate hydration across reloads, and Provider/Agent edit & toggle controls in Settings', async () => {
+  // Critical #2 + Important #3 + Important #4 + Important #1 (Settings sections & CostCalculatorModal)
+  it('supports CF Access multi-email typing in security section, live costEstimate hydration in CostCalculatorModal, and Provider/Agent edit & toggle controls in providers section', async () => {
     let settingsDoc = makeSettingsResponse();
     const gpProvider: ProviderAccountItem = {
       id: 'prov_gp',
@@ -366,6 +366,37 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
           preset: settingsDoc.zeroCostPreset,
         });
       }
+      if (url === '/api/v1/plans' && method === 'GET') {
+        return jsonOk({ items: [] });
+      }
+      if (url === '/api/v1/notifications/policies' && method === 'GET') {
+        return jsonOk({ items: [] });
+      }
+      if (url.startsWith('/api/v1/nodes') && method === 'GET') {
+        return jsonOk({ total: 80, limit: 200, offset: 0, items: [], facets: { groups: [], tags: [] } });
+      }
+      if (url === '/api/v1/dashboard/summary' && method === 'GET') {
+        return jsonOk({
+          nodeCounts: {
+            totalNodes: 80,
+            enabledNodes: 80,
+            uncheckedNodes: 0,
+            byStatus: {
+              healthy: 80,
+              partial_degraded: 0,
+              gfw_blocked: 0,
+              endpoint_unreachable: 0,
+              check_error_indeterminate: 0,
+              unsupported_protocol: 0,
+            },
+          },
+          abnormalNodes: [],
+          latestBatches: [],
+          providers: [],
+          quotaEstimate: estimateSystemCost({ nodeCount: 80, dedupRatio: 0.75, cfPlan: 'free', plans: [] }),
+          dlqPendingCount: 0,
+        });
+      }
       if (url === '/api/v1/providers' && method === 'GET') {
         return jsonOk({ items: [gpProvider, shProvider] });
       }
@@ -384,21 +415,25 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    render(<SettingsPage onPasswordChanged={() => {}} />);
-
-    // Important #4: CostCalculatorCard hydrates from live costEstimate (nodeCount=80, dedupRatio=0.75)
+    // Important #4: CostCalculatorModal on PlansPage hydrates from live costEstimate (nodeCount=80, dedupRatio=0.75)
+    const { unmount: unmountPlans } = render(<PlansPage />);
+    await screen.findByText('检测计划与分阶段探针编排');
+    fireEvent.click(screen.getByRole('button', { name: /成本计算器/ }));
+    const calcDialog = await screen.findByRole('dialog');
     await waitFor(() => {
-      expect((screen.getByLabelText('节点总数') as HTMLInputElement).value).toBe('80');
-      expect((screen.getByLabelText(/去重比例/) as HTMLInputElement).value).toBe('0.75');
+      expect((within(calcDialog).getByLabelText('节点总数') as HTMLInputElement).value).toBe('80');
+      expect((within(calcDialog).getByLabelText(/去重比例/) as HTMLInputElement).value).toBe('0.75');
     });
-
-    // User simulates editing calculator nodeCount to 250
-    const calcNodeInput = screen.getByLabelText('节点总数') as HTMLInputElement;
+    const calcNodeInput = within(calcDialog).getByLabelText('节点总数') as HTMLInputElement;
     fireEvent.change(calcNodeInput, { target: { value: '250' } });
     expect(calcNodeInput.value).toBe('250');
+    unmountPlans();
 
-    // Critical #2: Typing trailing comma & space into CF Access allowedEmails does NOT swallow them
-    const emailsInput = screen.getByLabelText(/允许登录的邮箱白名单/) as HTMLInputElement;
+    // Critical #2: Typing trailing comma & space into CF Access allowedEmails in security section does NOT swallow them
+    const { unmount: unmountSecurity } = render(
+      <SettingsPage section="security" onPasswordChanged={() => {}} />,
+    );
+    const emailsInput = (await screen.findByLabelText(/允许登录的邮箱白名单/)) as HTMLInputElement;
     expect(emailsInput.value).toBe('a@example.com');
     fireEvent.change(emailsInput, { target: { value: 'a@example.com,' } });
     expect(emailsInput.value).toBe('a@example.com,');
@@ -407,7 +442,7 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
     fireEvent.change(emailsInput, { target: { value: 'a@example.com, b@example.com' } });
     expect(emailsInput.value).toBe('a@example.com, b@example.com');
 
-    fireEvent.click(screen.getByRole('button', { name: '保存运行参数' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存访问控制' }));
     await waitFor(() => {
       const settingsPatch = recordedCalls.find(
         (c) => c.url === '/api/v1/settings' && c.method === 'PATCH',
@@ -417,8 +452,11 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
         (settingsPatch?.body as { cf_access: { allowedEmails: string[] } }).cf_access.allowedEmails,
       ).toEqual(['a@example.com', 'b@example.com']);
     });
+    unmountSecurity();
 
-    // Important #3: Edit provider (preserving secret when blank) + modal validation error visibility
+    // Important #3: Edit provider (preserving secret when blank) + modal validation error visibility in providers section
+    render(<SettingsPage section="providers" onPasswordChanged={() => {}} />);
+    await screen.findByText('Globalping Free');
     fireEvent.click(screen.getByRole('button', { name: '编辑供应商 Globalping Free' }));
     const provDialog = screen.getByRole('dialog');
     fireEvent.change(within(provDialog).getByLabelText('显示名称'), { target: { value: '' } });
@@ -447,7 +485,7 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
     });
     expect((provPatch?.body as Record<string, unknown>).credentials).toBeUndefined();
 
-    // Toggle provider enabled -> triggers reload, verify calculator simulation edit (250) is NOT wiped
+    // Toggle provider enabled
     fireEvent.click(screen.getByRole('button', { name: '停用供应商 Globalping Primary' }));
     await waitFor(() => {
       const toggleCall = recordedCalls.find(
@@ -458,7 +496,6 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
       );
       expect(toggleCall).toBeDefined();
     });
-    expect((screen.getByLabelText('节点总数') as HTMLInputElement).value).toBe('250');
 
     // Edit self-hosted agent (preserving HMAC secret when blank + modal error visibility)
     fireEvent.click(screen.getByRole('button', { name: '编辑探针 Shanghai-CT' }));
@@ -1453,5 +1490,146 @@ describe('Task 11 Fix Round 1 UI regression tests', () => {
       config: { selectedNodeIds: ['1', '101805', '101201'] },
     });
     await screen.findByText(/已指定 3 个测试节点/);
+  });
+
+  it('syncs parent page on NodeDetailDrawer refresh-evidence and auto-refreshes status when manual diagnostic or bulk check-now completes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let nodeStatus: 'endpoint_unreachable' | 'gfw_blocked' = 'endpoint_unreachable';
+      let diagBatchPollCount = 0;
+      let bulkBatchPollCount = 0;
+
+      const onDataRefreshed = vi.fn();
+
+      const buildNodeItem = () =>
+        makeNode({
+          id: 'node_sync_1',
+          name: 'us DMIT_LAX_Reality',
+          host: '154.17.2.3',
+          port: 443,
+          endpointKey: '154.17.2.3:443',
+          currentState: {
+            status: nodeStatus,
+            gfwBlockScope: nodeStatus === 'gfw_blocked' ? 'ip_blocked' : 'none',
+            remediationHint: nodeStatus === 'gfw_blocked' ? '建议更换 IP' : null,
+            sourcePlanId: nodeStatus === 'gfw_blocked' ? null : 'plan_1',
+            lastBatchId: nodeStatus === 'gfw_blocked' ? 'batch_manual_done' : 'batch_old_sched',
+            lastCheckedAt: nodeStatus === 'gfw_blocked' ? 1700003600000 : 1700000000000,
+            lastValidCheckAt: 1700000000000,
+            lastStatusChangedAt: 1700003600000,
+            ruleVersion: 'v2.0',
+            explanationText: nodeStatus === 'gfw_blocked' ? '国内不可达，海外可达' : '定时巡检：目标端口无响应',
+            evidenceSummary: null,
+          },
+        });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/v1/nodes/node_sync_1' && method === 'GET') {
+          const item = buildNodeItem();
+          return jsonOk({
+            ...item,
+            planStates: [],
+            subscriptions: [],
+            latestObservations: [],
+          });
+        }
+        if (url.startsWith('/api/v1/nodes/node_sync_1/history') && method === 'GET') {
+          return jsonOk({ nodeId: 'node_sync_1', summaries: [], dailyStats: [] });
+        }
+        if (url === '/api/v1/nodes/node_sync_1/check-now' && method === 'POST') {
+          return jsonOk({ batchId: 'batch_diag_sync', nodeId: 'node_sync_1' }, 202);
+        }
+        if (url === '/api/v1/batches/batch_diag_sync' && method === 'GET') {
+          diagBatchPollCount += 1;
+          if (diagBatchPollCount >= 2) {
+            nodeStatus = 'gfw_blocked';
+            return jsonOk({ batch: { id: 'batch_diag_sync', status: 'completed' } });
+          }
+          return jsonOk({ batch: { id: 'batch_diag_sync', status: 'running' } });
+        }
+        if (url.startsWith('/api/v1/nodes?') && method === 'GET') {
+          const item = buildNodeItem();
+          return jsonOk({ total: 1, limit: 200, offset: 0, items: [item], facets: { groups: [], tags: [] } });
+        }
+        if (url === '/api/v1/subscriptions' && method === 'GET') {
+          return jsonOk({ items: [] });
+        }
+        if (url === '/api/v1/plans' && method === 'GET') {
+          return jsonOk({ items: [] });
+        }
+        if (url === '/api/v1/nodes/check-now' && method === 'POST') {
+          return jsonOk({ batchId: 'batch_bulk_sync', nodeCount: 1 }, 202);
+        }
+        if (url === '/api/v1/batches/batch_bulk_sync' && method === 'GET') {
+          bulkBatchPollCount += 1;
+          if (bulkBatchPollCount >= 2) {
+            nodeStatus = 'gfw_blocked';
+            return jsonOk({ batch: { id: 'batch_bulk_sync', status: 'completed' } });
+          }
+          return jsonOk({ batch: { id: 'batch_bulk_sync', status: 'running' } });
+        }
+        return jsonOk({});
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      // Part 1: NodeDetailDrawer refresh-evidence triggers onDataRefreshed, and diagnostic completion auto-refreshes badge + parent
+      const { unmount } = render(
+        <NodeDetailDrawer
+          nodeId="node_sync_1"
+          onClose={() => {}}
+          plans={[]}
+          onDataRefreshed={onDataRefreshed}
+        />,
+      );
+
+      await screen.findByText('us DMIT_LAX_Reality');
+      expect(screen.getByText('端点连接失败')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '刷新证据' }));
+      await waitFor(() => {
+        expect(onDataRefreshed).toHaveBeenCalledTimes(1);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '立即诊断检测' }));
+      const dialogs = screen.getAllByRole('dialog');
+      const modal = dialogs[dialogs.length - 1]!;
+      fireEvent.click(within(modal).getByRole('button', { name: '发起诊断' }));
+      await screen.findByText(/batch_diag_sync/);
+
+      // Advance fake timers so polling observes running -> completed and auto-refreshes drawer + parent
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('被墙 · IP')).toBeInTheDocument();
+        expect(screen.getByText(/单节点诊断已完成（批次 ID: batch_diag_sync）/)).toBeInTheDocument();
+      });
+      expect(onDataRefreshed.mock.calls.length).toBeGreaterThanOrEqual(2);
+      unmount();
+
+      // Part 2: NodesPage bulk manual probe auto-polls and refreshes node status in table
+      nodeStatus = 'endpoint_unreachable';
+      render(<NodesPage />);
+      await screen.findByText('us DMIT_LAX_Reality');
+      expect(screen.getAllByText('端点连接失败').length).toBeGreaterThanOrEqual(1);
+
+      fireEvent.click(screen.getByLabelText('全选节点'));
+      fireEvent.click(screen.getByRole('button', { name: '手动拨测' }));
+      await screen.findByText(/batch_bulk_sync/);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText(/手动拨测已完成（批次 ID：batch_bulk_sync）/)).toBeInTheDocument();
+        expect(screen.getByText('国内不可达，海外可达')).toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1260,7 +1260,7 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
   });
 
   describe('6. Manual triggers (manual_node hysteresis isolation vs manual_plan)', () => {
-    it('manual_node defaults mutateHysteresis=0 & sendNotifications=0 without polluting node_plan_states/node_current_states, while manual_plan defaults mutateHysteresis=1 & sendNotifications=0', async () => {
+    it('manual_node defaults mutateHysteresis=0 & sendNotifications=0, updates node_current_states without polluting node_plan_states, while manual_plan defaults mutateHysteresis=1 & sendNotifications=0', async () => {
       const db = createDb(env.DB);
       const { testEnv, sent } = createSpyEnv();
       const t0 = Date.parse('2026-12-07T09:00:00Z');
@@ -1331,7 +1331,8 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         }),
       };
 
-      // 1) manual_node -> must NOT mutate hysteresis or send notifications
+      // 1) manual_node -> must NOT mutate hysteresis or send notifications,
+      //    but MUST refresh node_current_states so Dashboard/Nodes/Detail stay consistent.
       const manNodeRes = await triggerManualBatch(
         testEnv,
         { type: 'manual_node', nodeId: 'n_man' },
@@ -1354,7 +1355,7 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         });
       }
 
-      // Diagnostic summary recorded, but node_plan_states & node_current_states untouched!
+      // Diagnostic summary recorded, node_plan_states untouched, node_current_states updated!
       const manNodeSummary = await db
         .select()
         .from(nodeBatchSummaries)
@@ -1369,13 +1370,17 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         .get();
       expect(planStateAfterNode?.status).toBe('healthy');
       expect(planStateAfterNode?.consecutiveAbnormalRounds).toBe(0);
+      expect(planStateAfterNode?.consecutiveHealthyRounds).toBe(3);
 
       const curStateAfterNode = await db
         .select()
         .from(nodeCurrentStates)
         .where(eq(nodeCurrentStates.nodeId, 'n_man'))
         .get();
-      expect(curStateAfterNode?.status).toBe('healthy');
+      expect(curStateAfterNode?.status).toBe('endpoint_unreachable');
+      expect(curStateAfterNode?.sourcePlanId).toBeNull();
+      expect(curStateAfterNode?.lastBatchId).toBe(manNodeRes.batchId);
+      expect(curStateAfterNode?.lastCheckedAt).toBe(t0);
 
       // 2) manual_plan -> mutates hysteresis (default true), no notifications (default false)
       const manPlanRes = await triggerManualBatch(
@@ -1418,6 +1423,9 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         .where(eq(nodeCurrentStates.nodeId, 'n_man'))
         .get();
       expect(curStateAfterPlan?.status).toBe('endpoint_unreachable');
+      expect(curStateAfterPlan?.sourcePlanId).toBe('plan_man');
+      expect(curStateAfterPlan?.lastBatchId).toBe(manPlanRes.batchId);
+      expect(curStateAfterPlan?.lastCheckedAt).toBe(t0 + 1000);
     });
   });
 
@@ -5991,7 +5999,7 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       expect(sent).toHaveLength(0);
     });
 
-    it('manual_node lights up node_current_states (sourcePlanId=null) for unchecked & unplanned nodes without touching node_plan_states or overwriting plan-owned node_current_states', async () => {
+    it('manual_node updates node_current_states (sourcePlanId=null) for unchecked, unplanned, and plan-owned nodes without touching node_plan_states and guards against stale out-of-order batches', async () => {
       const db = createDb(env.DB);
       const { testEnv, sent } = createSpyEnv();
       const t0 = Date.UTC(2026, 11, 9, 11, 30, 0);
@@ -6036,7 +6044,8 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         lastCheckedAt: t0 - 120_000,
       });
 
-      // n_planned has plan-owned node_plan_states & node_current_states (MUST NOT be touched!)
+      // n_planned has plan-owned node_plan_states & node_current_states:
+      // node_plan_states MUST remain untouched, while node_current_states MUST reflect fresh manual check!
       await db.insert(nodePlanStates).values({
         nodeId: 'n_planned',
         planId: 'plan_owner',
@@ -6130,15 +6139,17 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       expect(unplannedCur?.status).toBe('healthy');
       expect(unplannedCur?.lastBatchId).toBe(runRes.batchId);
 
-      // 3) n_planned's plan-owned current state & plan state MUST remain completely untouched!
+      // 3) n_planned's node_current_states IS updated to the latest manual result,
+      //    while node_plan_states hysteresis counters MUST remain completely untouched!
       const plannedCur = await db
         .select()
         .from(nodeCurrentStates)
         .where(eq(nodeCurrentStates.nodeId, 'n_planned'))
         .get();
-      expect(plannedCur?.sourcePlanId).toBe('plan_owner');
-      expect(plannedCur?.status).toBe('healthy');
-      expect(plannedCur?.lastCheckedAt).toBe(t0 - 60_000);
+      expect(plannedCur?.sourcePlanId).toBeNull();
+      expect(plannedCur?.status).toBe('endpoint_unreachable');
+      expect(plannedCur?.lastBatchId).toBe(runRes.batchId);
+      expect(plannedCur?.lastCheckedAt).toBe(t0);
 
       const plannedPlanState = await db
         .select()
@@ -6147,6 +6158,58 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
         .get();
       expect(plannedPlanState?.status).toBe('healthy');
       expect(plannedPlanState?.consecutiveAbnormalRounds).toBe(0);
+      expect(plannedPlanState?.consecutiveHealthyRounds).toBe(2);
+
+      // 4) Stale out-of-order manual batch finalizing with older timestamp (t0 - 10_000) MUST NOT overwrite newer state!
+      const staleRes = await triggerManualBatch(
+        testEnv,
+        {
+          type: 'manual_node',
+          nodeIds: ['n_planned'],
+          stagesConfig: StagesConfigSchema.parse({
+            primary: [
+              {
+                providerAccountId: 'prov_gp_lit',
+                checkTypes: ['tcping'],
+                probeSelection: { groups: ['cn_ct', 'overseas'], limitPerGroup: 1 },
+              },
+            ],
+            review: [],
+            enableControlCheckOnFailure: false,
+          }),
+        },
+        { nowMs: t0 - 10_000 },
+      );
+
+      const healthyAdapter: Partial<ProbeProviderAdapter> = {
+        submitCheck: async () => ({
+          mode: 'sync',
+          immediateObservations: [
+            { probeCode: 'gp-ct', probeGroup: 'cn_ct', ipVersion: 4, success: true, rttAvgMs: 20, errorClass: 'none' },
+            { probeCode: 'gp-os', probeGroup: 'overseas', ipVersion: 4, success: true, rttAvgMs: 10, errorClass: 'none' },
+          ],
+        }),
+      };
+
+      let staleGuard = 0;
+      while (sent.length > 0 && staleGuard < 15) {
+        staleGuard++;
+        const mb = makeMessageBatch([sent.shift()!.body]);
+        await handleCheckQueueBatch(mb.batch, testEnv, {
+          adapterOverride: healthyAdapter,
+          nowMs: t0 - 10_000,
+        });
+      }
+
+      const plannedCurAfterStale = await db
+        .select()
+        .from(nodeCurrentStates)
+        .where(eq(nodeCurrentStates.nodeId, 'n_planned'))
+        .get();
+      expect(plannedCurAfterStale?.status).toBe('endpoint_unreachable');
+      expect(plannedCurAfterStale?.lastBatchId).toBe(runRes.batchId);
+      expect(plannedCurAfterStale?.lastBatchId).not.toBe(staleRes.batchId);
+      expect(plannedCurAfterStale?.lastCheckedAt).toBe(t0);
     });
 
     it('reuses existing same-batch valid icmp_ping observations without duplicate billing and skips self_hosted agents with supportsIcmp=0', async () => {
@@ -6668,7 +6731,7 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       expect(sumB?.explanationText).toContain('计划已配置大陆探针，但未获取到有效大陆运营商观测');
     });
 
-    it('Final Fix Wave (#1): manual_node with mutateHysteresis=1 and planId=null lights up node_current_states (sourcePlanId=null) without touching node_plan_states or plan-owned rows', async () => {
+    it('Final Fix Wave (#1): manual_node with mutateHysteresis=1 and planId=null updates node_current_states (sourcePlanId=null) for both unplanned and plan-owned nodes without touching node_plan_states', async () => {
       const t0 = Date.UTC(2026, 11, 21, 9, 0, 0);
       const { testEnv, sent } = createSpyEnv();
       const db = createDb(testEnv.DB);
@@ -6798,15 +6861,18 @@ describe('Task 7: Plan B scheduler, chunked Queues engine, queue-saver mode & sa
       const planStates = await db.select().from(nodePlanStates).all();
       expect(planStates).toHaveLength(0);
 
-      // Plan-owned node_current_states row MUST NEVER be overwritten!
+      // Plan-owned node's displayed current state MUST also reflect the latest manual probe result!
       const ownedCur = await db
         .select()
         .from(nodeCurrentStates)
         .where(eq(nodeCurrentStates.nodeId, 'n_f1_plan_owned'))
         .get();
-      expect(ownedCur?.sourcePlanId).toBe('plan_f1_other');
-      expect(ownedCur?.status).toBe('gfw_blocked');
-      expect(ownedCur?.gfwBlockScope).toBe('port_blocked');
+      expect(ownedCur?.sourcePlanId).toBeNull();
+      expect(ownedCur?.status).toBe('healthy');
+      expect(ownedCur?.gfwBlockScope).toBe('none');
+      expect(ownedCur?.remediationHint).toBeNull();
+      expect(ownedCur?.lastBatchId).toBe(triggered.batchId);
+      expect(ownedCur?.lastCheckedAt).toBe(t0);
     });
 
     it('Final Fix Wave (#7): tries 3rd failed CN ISP (cn_cm) when cn_ct/cn_cu lack ICMP capability and completes IPv6 two-stage block_diagnose_icmp -> block_diagnose_aux', async () => {

@@ -18,11 +18,12 @@ import type {
   ProbeGroup,
   ProviderType,
   StagesConfig,
+  SystemUpdateCheckData,
   Thresholds,
   TransportFamily,
 } from '@nodecheck/shared';
 
-export type { DashboardNodeLatencyItem, IspCellState, IspLatencyCell };
+export type { DashboardNodeLatencyItem, IspCellState, IspLatencyCell, SystemUpdateCheckData };
 
 export interface ApiEnvelopeSuccess<T> {
   ok: true;
@@ -1146,6 +1147,9 @@ export const api = {
       cost_model?: Partial<CostModelSettingsDoc>;
       cf_access?: Partial<CfAccessSettingsDoc>;
     }) => apiRequest<SettingsGetResponse>('/api/v1/settings', { method: 'PATCH', body }),
+    getUpdateStatus: () => apiRequest<SystemUpdateCheckData>('/api/v1/settings/update-check'),
+    checkUpdateNow: () =>
+      apiRequest<SystemUpdateCheckData>('/api/v1/settings/update-check', { method: 'POST' }),
     costEstimate: (body?: Partial<CostEstimateInput> & { useLiveData?: boolean }) =>
       apiRequest<{
         input: CostEstimateInput;

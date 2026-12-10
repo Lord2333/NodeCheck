@@ -28,6 +28,7 @@ import {
 } from '../../db/schema';
 import { computeNextRunUtc, validateCronExpr } from '../../scheduler/cron';
 import { normalizeCfAccessTeamDomain } from '../../security/cf-access';
+import { getSystemUpdateStatus } from '../../system/update-check';
 import {
   ApiError,
   CfAccessModeSchema,
@@ -408,6 +409,18 @@ export function createSettingsRoutes(): Hono<ApiAppEnv> {
         hashVersion: authCfg?.hashVersion ?? null,
       },
     });
+  });
+
+  app.get('/update-check', async (c) => {
+    const db = c.get('db');
+    const result = await getSystemUpdateStatus(db, { force: false });
+    return ok(c, result);
+  });
+
+  app.post('/update-check', async (c) => {
+    const db = c.get('db');
+    const result = await getSystemUpdateStatus(db, { force: true });
+    return ok(c, result);
   });
 
   app.post('/cost-estimate', async (c) => {

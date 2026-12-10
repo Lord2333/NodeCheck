@@ -5,6 +5,14 @@ import {
   safeFetchWithRedirects,
 } from '../security/ssrf';
 import type { NotificationAlertType, NotificationSeverity } from './policy';
+import {
+  renderEmailHtmlReport,
+  renderFeishuInteractiveCard,
+  renderRichMarkdownReport,
+  renderTelegramHtmlMessages,
+  renderWeComMarkdownMessages,
+  type NotificationRichReport,
+} from './rich-format';
 
 export type BuiltinChannelType =
   | 'telegram'
@@ -32,6 +40,7 @@ export interface NotificationMessage {
   alertType?: NotificationAlertType;
   severity?: NotificationSeverity;
   templateVars?: Record<string, string | number | boolean | null | undefined>;
+  richReport?: NotificationRichReport;
 }
 
 export interface EmailBindingLike {
@@ -303,21 +312,37 @@ function formatFullText(message: Pick<NotificationMessage, 'title' | 'content'>)
 
 /**
  * Estimates external HTTP fetch subrequests required to send `message` on `channelType`,
- * accounting for Telegram (4096-char) and WeCom (4096-byte) multi-chunk splitting and
- * `email_cf` (0 external HTTP subrequests).
+ * accounting for Telegram (4096-char plain or rich HTML) and WeCom (4096-byte plain or rich Markdown)
+ * multi-chunk splitting and `email_cf` (0 external HTTP subrequests).
  */
 export function estimateChannelMessageSubrequests(
   channelType: string,
-  message: Pick<NotificationMessage, 'title' | 'content'>,
+  message: Pick<NotificationMessage, 'title' | 'content' | 'alertType' | 'severity' | 'richReport'>,
+  opts?: { channelConfig?: Record<string, unknown>; nowMs?: number },
 ): number {
   const normalized = channelType.trim().toLowerCase();
   if (normalized === 'email_cf') {
     return 0;
   }
+  const nowMs = opts?.nowMs ?? Date.now();
+  const cfg = opts?.channelConfig ?? {};
   if (normalized === 'telegram') {
+    const rawParseMode = readNonEmptyString(cfg, 'parseMode');
+    const lowerMode = rawParseMode?.toLowerCase();
+    const isExplicitPlain = lowerMode === 'text' || lowerMode === 'plain';
+    const useRichHtml =
+      !isExplicitPlain &&
+      (lowerMode === 'html' || (!rawParseMode && Boolean(message.richReport)));
+    if (useRichHtml) {
+      return Math.max(1, renderTelegramHtmlMessages(message, nowMs).length);
+    }
     return Math.max(1, splitMessageByLimit(formatFullText(message), TELEGRAM_MAX_CHARS, 'chars').length);
   }
   if (normalized === 'wecom') {
+    const msgType = cfg.msgType === 'markdown' ? 'markdown' : 'text';
+    if (msgType === 'markdown' && message.richReport) {
+      return Math.max(1, renderWeComMarkdownMessages(message, nowMs).length);
+    }
     return Math.max(1, splitMessageByLimit(formatFullText(message), WECOM_MAX_BYTES, 'bytes').length);
   }
   return 1;
@@ -452,7 +477,18 @@ const sendTelegram: ChannelSender = async (channel, message, opts) => {
     };
   }
 
-  const parseMode = readNonEmptyString(channel.config, 'parseMode');
+  const rawParseMode = readNonEmptyString(channel.config, 'parseMode');
+  const lowerParseMode = rawParseMode?.toLowerCase();
+  const isExplicitPlain = lowerParseMode === 'text' || lowerParseMode === 'plain';
+  const useRichHtml =
+    !isExplicitPlain &&
+    (lowerParseMode === 'html' || (!rawParseMode && Boolean(message.richReport)));
+  const effectiveParseMode = isExplicitPlain
+    ? undefined
+    : useRichHtml
+      ? 'HTML'
+      : (rawParseMode ?? undefined);
+
   const disableNotification =
     typeof channel.config.disableNotification === 'boolean'
       ? channel.config.disableNotification
@@ -463,7 +499,9 @@ const sendTelegram: ChannelSender = async (channel, message, opts) => {
       ? channel.config.messageThreadId
       : undefined;
 
-  const chunks = splitMessageByLimit(formatFullText(message), TELEGRAM_MAX_CHARS, 'chars');
+  const chunks = useRichHtml
+    ? renderTelegramHtmlMessages(message, opts.nowMs)
+    : splitMessageByLimit(formatFullText(message), TELEGRAM_MAX_CHARS, 'chars');
   let chunksSent = 0;
   let lastStatus: number | undefined;
 
@@ -472,8 +510,8 @@ const sendTelegram: ChannelSender = async (channel, message, opts) => {
       chat_id: chatId,
       text: chunk,
     };
-    if (parseMode) {
-      payload.parse_mode = parseMode;
+    if (effectiveParseMode) {
+      payload.parse_mode = effectiveParseMode;
     }
     if (disableNotification !== undefined) {
       payload.disable_notification = disableNotification;
@@ -556,12 +594,16 @@ const sendFeishu: ChannelSender = async (channel, message, opts) => {
     };
   }
 
-  const payload: Record<string, unknown> = {
-    msg_type: 'text',
-    content: {
-      text: formatFullText(message),
-    },
-  };
+  const msgType = channel.config.msgType === 'text' ? 'text' : 'interactive';
+  const payload: Record<string, unknown> =
+    msgType === 'text'
+      ? {
+          msg_type: 'text',
+          content: {
+            text: formatFullText(message),
+          },
+        }
+      : renderFeishuInteractiveCard(message, opts.nowMs);
 
   if (secret) {
     const timestamp = String(Math.floor(opts.nowMs / 1000));
@@ -648,7 +690,10 @@ const sendWeCom: ChannelSender = async (channel, message, opts) => {
     };
   }
 
-  const chunks = splitMessageByLimit(formatFullText(message), WECOM_MAX_BYTES, 'bytes');
+  const chunks =
+    msgType === 'markdown' && message.richReport
+      ? renderWeComMarkdownMessages(message, opts.nowMs)
+      : splitMessageByLimit(formatFullText(message), WECOM_MAX_BYTES, 'bytes');
   let chunksSent = 0;
   let lastStatus: number | undefined;
 
@@ -736,10 +781,18 @@ const sendPushPlus: ChannelSender = async (channel, message, opts) => {
     };
   }
 
+  const templateLower = template.toLowerCase();
+  const renderedContent =
+    message.richReport && templateLower === 'html'
+      ? renderEmailHtmlReport(message, opts.nowMs)
+      : message.richReport && templateLower === 'markdown'
+        ? renderRichMarkdownReport(message, opts.nowMs)
+        : message.content;
+
   const payload: Record<string, unknown> = {
     token,
     title: message.title,
-    content: message.content,
+    content: renderedContent,
     template,
   };
   if (topic) payload.topic = topic;
@@ -816,6 +869,7 @@ const sendEmailCf: ChannelSender = async (channel, message, opts) => {
     to: recipients.length === 1 ? recipients[0] : recipients,
     subject,
     text: message.content,
+    html: renderEmailHtmlReport(message, opts.nowMs),
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -882,6 +936,7 @@ const sendEmailResend: ChannelSender = async (channel, message, opts) => {
           to: recipients,
           subject,
           text: message.content,
+          html: renderEmailHtmlReport(message, opts.nowMs),
         }),
       },
     });
@@ -955,6 +1010,7 @@ const sendEmailBrevo: ChannelSender = async (channel, message, opts) => {
             to: recipients.map((email) => ({ email })),
             subject,
             textContent: message.content,
+            htmlContent: renderEmailHtmlReport(message, opts.nowMs),
           }),
         },
       },
@@ -1354,9 +1410,16 @@ const sendApprise: ChannelSender = async (channel, message, opts) => {
     }
   }
 
+  const renderedBody =
+    message.richReport && notifyFormat === 'html'
+      ? renderEmailHtmlReport(message, opts.nowMs)
+      : message.richReport && notifyFormat === 'markdown'
+        ? renderRichMarkdownReport(message, opts.nowMs)
+        : message.content;
+
   const payload: Record<string, unknown> = {
     title: message.title,
-    body: message.content,
+    body: renderedBody,
     type: notifyType,
     format: notifyFormat,
   };

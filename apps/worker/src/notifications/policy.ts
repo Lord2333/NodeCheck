@@ -1,4 +1,5 @@
 import {
+  APP_VERSION,
   normalizeNodeStatus,
   type GfwBlockScope,
   type IpProtocol,
@@ -15,6 +16,15 @@ import {
   type VerdictEvidenceSummary,
 } from '../engine/rollup';
 import type { BlockScopeEscalationKind } from '../engine/verdict';
+import {
+  formatDurationLabel,
+  formatRichTestTimestamp,
+  formatTriggerTypeLabel,
+  type NotificationAbnormalAnalysisItem,
+  type NotificationNodeResultItem,
+  type NotificationQuotaSummary,
+  type NotificationRichReport,
+} from './rich-format';
 
 export const IP_PROTOCOL_LABELS: Readonly<Record<IpProtocol, string>> = {
   ipv4: 'IPv4',
@@ -34,6 +44,15 @@ export type NotificationLogStatus =
   | 'suppressed_quiet';
 export type SuppressionReason = 'suppressed_cooldown' | 'suppressed_quiet';
 export type NotificationSeverity = 'info' | 'warning' | 'critical';
+
+export interface NotificationBatchMetadata {
+  testedAtMs?: number;
+  startedAtMs?: number | null;
+  finishedAtMs?: number | null;
+  timezone?: string;
+  triggerType?: string | null;
+  quotaUsage?: NotificationQuotaSummary | null;
+}
 
 export interface QuietHoursConfig {
   enabled: boolean;
@@ -108,6 +127,7 @@ export interface NotificationDispatchPlan {
   content: string;
   severity: NotificationSeverity;
   templateVars: Record<string, string | number | boolean | null>;
+  richReport?: NotificationRichReport;
   createdAt: number;
 }
 
@@ -169,6 +189,7 @@ export interface MorningDigestMessage {
   nodeIds: string[];
   totalSuppressedEvents: number;
   templateVars: Record<string, string | number | boolean | null>;
+  richReport?: NotificationRichReport;
 }
 
 const DEFAULT_COOLDOWN_MIN = 60;
@@ -601,11 +622,187 @@ function buildNodeTemplateVarFields(
   };
 }
 
+function formatCleanNodeDisplayName(
+  node: Pick<BatchNodeResultInput, 'nodeId' | 'nodeName' | 'host' | 'port'>,
+): string {
+  const base = node.nodeName?.trim() || node.nodeId;
+  if (node.host && node.port != null) {
+    return `${base} (${node.host}:${node.port})`;
+  }
+  if (node.host) {
+    return `${base} (${node.host})`;
+  }
+  return base;
+}
+
+function resolveBatchTiming(
+  nowMs: number,
+  batchMeta?: NotificationBatchMetadata,
+): {
+  timezone: string;
+  testedAtMs: number;
+  testedAtFormatted: string;
+  durationSec: number | null;
+  triggerLabel: string | null;
+} {
+  const timezone = batchMeta?.timezone?.trim() || DEFAULT_TIMEZONE;
+  const testedAtMs = batchMeta?.finishedAtMs ?? batchMeta?.testedAtMs ?? nowMs;
+  const testedAtFormatted = formatRichTestTimestamp(testedAtMs, timezone);
+  const durationSec =
+    batchMeta?.startedAtMs != null &&
+    batchMeta?.finishedAtMs != null &&
+    Number.isFinite(batchMeta.startedAtMs) &&
+    Number.isFinite(batchMeta.finishedAtMs) &&
+    batchMeta.finishedAtMs >= batchMeta.startedAtMs
+      ? Math.round((batchMeta.finishedAtMs - batchMeta.startedAtMs) / 1000)
+      : null;
+  const triggerLabel = formatTriggerTypeLabel(batchMeta?.triggerType);
+  return { timezone, testedAtMs, testedAtFormatted, durationSec, triggerLabel };
+}
+
+function buildNodesRichReport(params: {
+  kind: 'batch_summary' | 'per_node';
+  headerTitle: string;
+  severity: NotificationSeverity;
+  alertType: NotificationAlertType;
+  planName: string | null;
+  batchId: string | null;
+  nodes: readonly BatchNodeResultInput[];
+  nowMs: number;
+  batchMeta?: NotificationBatchMetadata;
+}): NotificationRichReport {
+  const timing = resolveBatchTiming(params.nowMs, params.batchMeta);
+  let healthy = 0;
+  let abnormal = 0;
+  let gfwBlocked = 0;
+  let unreachable = 0;
+  let degraded = 0;
+  let indeterminate = 0;
+  let recovered = 0;
+
+  const nodeResults: NotificationNodeResultItem[] = [];
+  const abnormalAnalysis: NotificationAbnormalAnalysisItem[] = [];
+
+  for (const node of params.nodes) {
+    const status = normalizeNodeStatus(node.status);
+    const prevStatus = node.prevStatus != null ? normalizeNodeStatus(node.prevStatus) : null;
+    const currScope = maskGfwBlockScopeForStatus(status, node.gfwBlockScope);
+    const prevScope = maskGfwBlockScopeForStatus(prevStatus, node.prevGfwBlockScope);
+    const statusLabel = formatStatusLabelWithScope(status, currScope);
+    const prevStatusLabel =
+      prevStatus != null ? formatStatusLabelWithScope(prevStatus, prevScope) : null;
+    const ipProtocolLabel =
+      node.ipProtocol && node.ipProtocol !== 'unknown'
+        ? IP_PROTOCOL_LABELS[node.ipProtocol]
+        : null;
+    const nodeDisplayName = formatCleanNodeDisplayName(node);
+    const cnLatencySummary = node.cnLatencySummary?.trim() || null;
+    const avgRttMs =
+      typeof node.avgRttMs === 'number' && Number.isFinite(node.avgRttMs) ? node.avgRttMs : null;
+
+    let statusTransition: string | null = null;
+    if (node.statusChanged && prevStatus != null && prevStatus !== status && prevStatusLabel) {
+      statusTransition = `${prevStatusLabel} → ${statusLabel}`;
+    } else if (prevScope !== 'none' && currScope !== 'none' && prevScope !== currScope) {
+      statusTransition = `${formatStatusLabelWithScope(status, prevScope)} → ${statusLabel}`;
+    }
+
+    if (status === 'healthy') {
+      healthy += 1;
+      if (isRecoveryTransition(node)) {
+        recovered += 1;
+      }
+    } else if (isAbnormalNodeStatus(status)) {
+      abnormal += 1;
+      if (status === 'gfw_blocked') gfwBlocked += 1;
+      else if (status === 'endpoint_unreachable') unreachable += 1;
+      else if (status === 'partial_degraded') degraded += 1;
+    } else {
+      indeterminate += 1;
+    }
+
+    nodeResults.push({
+      nodeDisplayName,
+      ipProtocolLabel,
+      status,
+      statusLabel,
+      prevStatusLabel,
+      cnLatencySummary,
+      avgRttMs,
+      statusTransition,
+    });
+
+    if (isAbnormalNodeStatus(status)) {
+      const gfwBlockScopeLabel = currScope !== 'none' ? GFW_BLOCK_SCOPE_LABELS[currScope] : null;
+      const explanationText = node.explanationText?.trim() || null;
+      const remediationHint = maskRemediationHintForStatus(status, node.remediationHint);
+      abnormalAnalysis.push({
+        nodeDisplayName,
+        ipProtocolLabel,
+        status,
+        statusLabel,
+        prevStatusLabel,
+        gfwBlockScopeLabel,
+        cnLatencySummary,
+        avgRttMs,
+        explanationText,
+        remediationHint,
+      });
+    }
+  }
+
+  return {
+    kind: params.kind,
+    headerTitle: params.headerTitle,
+    severity: params.severity,
+    alertType: params.alertType,
+    appVersion: APP_VERSION,
+    planName: params.planName,
+    triggerLabel: timing.triggerLabel,
+    batchId: params.batchId,
+    testedAtMs: timing.testedAtMs,
+    testedAtFormatted: timing.testedAtFormatted,
+    timezone: timing.timezone,
+    durationSec: timing.durationSec,
+    counts: {
+      total: params.nodes.length,
+      healthy,
+      abnormal,
+      gfwBlocked,
+      unreachable,
+      degraded,
+      indeterminate,
+      recovered,
+    },
+    quotaUsage: params.batchMeta?.quotaUsage ?? null,
+    nodeResults,
+    abnormalAnalysis,
+  };
+}
+
+function appendBatchMetaPlainLines(
+  lines: string[],
+  batchMeta: NotificationBatchMetadata | undefined,
+  timing: ReturnType<typeof resolveBatchTiming>,
+): void {
+  if (!batchMeta) {
+    return;
+  }
+  const durationLabel = formatDurationLabel(timing.durationSec);
+  lines.push(
+    `测试时间：${timing.testedAtFormatted}${durationLabel ? `（耗时 ${durationLabel}）` : ''}`,
+  );
+  if (batchMeta.quotaUsage) {
+    lines.push(`消耗额度：${batchMeta.quotaUsage.summaryText}`);
+  }
+}
+
 function buildPerNodeDispatch(
   channelId: string,
   node: BatchNodeResultInput,
   alertType: NotificationAlertType,
   nowMs: number,
+  batchMeta?: NotificationBatchMetadata,
 ): NotificationDispatchPlan {
   const displayName = formatNodeDisplayName(node);
   const status = normalizeNodeStatus(node.status);
@@ -619,12 +816,26 @@ function buildPerNodeDispatch(
       ? `NodeCheck 节点告警：${node.nodeName?.trim() || node.nodeId} (${titleStatusLabel})`
       : `NodeCheck 节点巡检：${node.nodeName?.trim() || node.nodeId} (${statusLabel})`;
 
+  const timing = resolveBatchTiming(nowMs, batchMeta);
   const lines = [formatNodeLine(node)];
   if (node.planName) {
     lines.push(`检测计划：${node.planName}`);
   }
+  appendBatchMetaPlainLines(lines, batchMeta, timing);
   const content = lines.join('\n');
   const severity: NotificationSeverity = isRecovery ? 'info' : computeSeverity([node]);
+
+  const richReport = buildNodesRichReport({
+    kind: 'per_node',
+    headerTitle: title,
+    severity,
+    alertType,
+    planName: node.planName ?? null,
+    batchId: node.batchId ?? null,
+    nodes: [node],
+    nowMs,
+    batchMeta,
+  });
 
   return {
     channelId,
@@ -646,6 +857,10 @@ function buildPerNodeDispatch(
       severity,
       timestamp: Math.floor(nowMs / 1000),
       isoTime: new Date(nowMs).toISOString(),
+      testedAt: timing.testedAtFormatted,
+      quotaUsage: batchMeta?.quotaUsage?.summaryText ?? '',
+      totalCostUnits: batchMeta?.quotaUsage?.totalCostUnits ?? 0,
+      appVersion: APP_VERSION,
       batchId: node.batchId ?? null,
       planId: node.planId ?? null,
       planName: node.planName ?? null,
@@ -664,6 +879,7 @@ function buildPerNodeDispatch(
       recoveryCount: isRecovery ? 1 : 0,
       ...buildNodeTemplateVarFields(node),
     },
+    richReport,
     createdAt: nowMs,
   };
 }
@@ -674,6 +890,7 @@ function buildBatchSummaryDispatch(
   triggeredCandidates: readonly TriggeredNodeCandidate[],
   alertType: NotificationAlertType,
   nowMs: number,
+  batchMeta?: NotificationBatchMetadata,
 ): NotificationDispatchPlan {
   let abnormalCount = 0;
   let healthyCount = 0;
@@ -702,11 +919,25 @@ function buildBatchSummaryDispatch(
         ? `${planPrefix}NodeCheck 巡检告警（异常 ${abnormalCount} / 共 ${nodes.length}）`
         : `${planPrefix}NodeCheck 巡检汇报（全部正常，共 ${nodes.length} 个节点）`;
 
+  const timing = resolveBatchTiming(nowMs, batchMeta);
   const lines = nodes.map((n) => formatNodeLine(n));
+  appendBatchMetaPlainLines(lines, batchMeta, timing);
   const content = lines.join('\n');
   const severity: NotificationSeverity =
     alertType === 'recovery' ? 'info' : computeSeverity(nodes);
   const highestStatus = computeHighestStatus(nodes);
+
+  const richReport = buildNodesRichReport({
+    kind: 'batch_summary',
+    headerTitle: title,
+    severity,
+    alertType,
+    planName,
+    batchId: first?.batchId ?? null,
+    nodes,
+    nowMs,
+    batchMeta,
+  });
 
   return {
     channelId,
@@ -731,6 +962,10 @@ function buildBatchSummaryDispatch(
       severity,
       timestamp: Math.floor(nowMs / 1000),
       isoTime: new Date(nowMs).toISOString(),
+      testedAt: timing.testedAtFormatted,
+      quotaUsage: batchMeta?.quotaUsage?.summaryText ?? '',
+      totalCostUnits: batchMeta?.quotaUsage?.totalCostUnits ?? 0,
+      appVersion: APP_VERSION,
       batchId: first?.batchId ?? null,
       planId: first?.planId ?? null,
       planName,
@@ -744,6 +979,7 @@ function buildBatchSummaryDispatch(
       recoveryCount,
       ...buildNodeTemplateVarFields(leadNode),
     },
+    richReport,
     createdAt: nowMs,
   };
 }
@@ -765,6 +1001,7 @@ export function evaluateNotificationPolicyDetailed(
   batchResults: readonly BatchNodeResultInput[],
   recentLogs: readonly RecentNotificationLogInput[],
   nowMs: number,
+  batchMeta?: NotificationBatchMetadata,
 ): PolicyEvaluationResult {
   const channelIds = deduplicateChannelIds(policy.channelIds);
   if (channelIds.length === 0 || batchResults.length === 0) {
@@ -922,7 +1159,7 @@ export function evaluateNotificationPolicyDetailed(
     if (policy.aggregationMode === 'per_node') {
       for (const candidate of eligibleCandidates) {
         dispatches.push(
-          buildPerNodeDispatch(channelId, candidate.node, candidate.alertType, nowMs),
+          buildPerNodeDispatch(channelId, candidate.node, candidate.alertType, nowMs, batchMeta),
         );
       }
     } else {
@@ -939,6 +1176,7 @@ export function evaluateNotificationPolicyDetailed(
           eligibleCandidates,
           summaryAlertType,
           nowMs,
+          batchMeta,
         ),
       );
     }
@@ -956,8 +1194,15 @@ export function evaluateNotificationPolicy(
   batchResults: readonly BatchNodeResultInput[],
   recentLogs: readonly RecentNotificationLogInput[],
   nowMs: number,
+  batchMeta?: NotificationBatchMetadata,
 ): NotificationDispatchPlan[] {
-  return evaluateNotificationPolicyDetailed(policy, batchResults, recentLogs, nowMs).dispatches;
+  return evaluateNotificationPolicyDetailed(
+    policy,
+    batchResults,
+    recentLogs,
+    nowMs,
+    batchMeta,
+  ).dispatches;
 }
 
 /**
@@ -1055,6 +1300,8 @@ export function buildMorningDigest(
     return getGfwBlockScopeSeverity(b.gfwBlockScope) - getGfwBlockScopeSeverity(a.gfwBlockScope);
   });
   const nowMs = opts?.nowMs ?? Math.max(...items.map((i) => i.latestAt));
+  const timezone = opts?.timezone?.trim() || DEFAULT_TIMEZONE;
+  const testedAtFormatted = formatRichTestTimestamp(nowMs, timezone);
   const title = `NodeCheck 早间汇总（夜间共抑制 ${quietEntries.length} 条，涉及 ${items.length} 个节点）`;
   const lines = items.map((item) => {
     const protoSuffix =
@@ -1095,6 +1342,95 @@ export function buildMorningDigest(
 
   const nodeIds = items.map((i) => i.nodeId).filter((id): id is string => id !== null);
 
+  let healthy = 0;
+  let abnormal = 0;
+  let gfwBlocked = 0;
+  let unreachable = 0;
+  let degraded = 0;
+  let indeterminate = 0;
+  const nodeResults: NotificationNodeResultItem[] = [];
+  const abnormalAnalysis: NotificationAbnormalAnalysisItem[] = [];
+
+  for (const item of items) {
+    const maskedScope = maskGfwBlockScopeForStatus(item.status, item.gfwBlockScope);
+    const statusLabel = formatStatusLabelWithScope(item.status, maskedScope);
+    const ipProtocolLabel =
+      item.ipProtocol && item.ipProtocol !== 'unknown'
+        ? IP_PROTOCOL_LABELS[item.ipProtocol]
+        : null;
+    const nodeDisplayName =
+      item.host && item.port != null
+        ? `${item.nodeName} (${item.host}:${item.port})`
+        : item.host
+          ? `${item.nodeName} (${item.host})`
+          : item.nodeName;
+    const cnLatencySummary = item.cnLatencySummary?.trim() || null;
+
+    if (item.status === 'healthy') healthy += 1;
+    else if (isAbnormalNodeStatus(item.status)) {
+      abnormal += 1;
+      if (item.status === 'gfw_blocked') gfwBlocked += 1;
+      else if (item.status === 'endpoint_unreachable') unreachable += 1;
+      else if (item.status === 'partial_degraded') degraded += 1;
+    } else {
+      indeterminate += 1;
+    }
+
+    nodeResults.push({
+      nodeDisplayName,
+      ipProtocolLabel,
+      status: item.status,
+      statusLabel: `${statusLabel}（夜间 ${item.count} 次）`,
+      prevStatusLabel: null,
+      cnLatencySummary,
+      avgRttMs: null,
+      statusTransition: null,
+    });
+
+    if (isAbnormalNodeStatus(item.status)) {
+      abnormalAnalysis.push({
+        nodeDisplayName,
+        ipProtocolLabel,
+        status: item.status,
+        statusLabel,
+        prevStatusLabel: null,
+        gfwBlockScopeLabel: maskedScope !== 'none' ? GFW_BLOCK_SCOPE_LABELS[maskedScope] : null,
+        cnLatencySummary,
+        avgRttMs: null,
+        explanationText: item.explanationText?.trim() || null,
+        remediationHint: maskRemediationHintForStatus(item.status, item.remediationHint),
+      });
+    }
+  }
+
+  const richReport: NotificationRichReport = {
+    kind: 'morning_digest',
+    headerTitle: title,
+    severity,
+    alertType: 'node_result',
+    appVersion: APP_VERSION,
+    planName: '静默时段早间汇总',
+    triggerLabel: '静默时段早间汇总',
+    batchId: null,
+    testedAtMs: nowMs,
+    testedAtFormatted,
+    timezone,
+    durationSec: null,
+    counts: {
+      total: items.length,
+      healthy,
+      abnormal,
+      gfwBlocked,
+      unreachable,
+      degraded,
+      indeterminate,
+      recovered: 0,
+    },
+    quotaUsage: null,
+    nodeResults,
+    abnormalAnalysis,
+  };
+
   return {
     title,
     content,
@@ -1110,10 +1446,15 @@ export function buildMorningDigest(
       severity,
       timestamp: Math.floor(nowMs / 1000),
       isoTime: new Date(nowMs).toISOString(),
+      testedAt: testedAtFormatted,
+      quotaUsage: '',
+      totalCostUnits: 0,
+      appVersion: APP_VERSION,
       nodeCount: items.length,
       totalSuppressedEvents: quietEntries.length,
-      timezone: opts?.timezone ?? DEFAULT_TIMEZONE,
+      timezone,
     },
+    richReport,
   };
 }
 
@@ -1125,7 +1466,7 @@ export function buildSystemAlertDispatch(
   policy: NotificationPolicyInput,
   alert: SystemAlertInput,
   nowMs: number,
-  opts?: { respectQuietHours?: boolean },
+  opts?: { respectQuietHours?: boolean; timezone?: string },
 ): NotificationDispatchPlan[] {
   if (policy.systemAlertsEnabled === false) {
     return [];
@@ -1140,6 +1481,8 @@ export function buildSystemAlertDispatch(
   }
 
   const severity: NotificationSeverity = alert.severity ?? 'warning';
+  const timezone = opts?.timezone?.trim() || policy.quietHours?.timezone?.trim() || DEFAULT_TIMEZONE;
+  const testedAtFormatted = formatRichTestTimestamp(nowMs, timezone);
   const title = `NodeCheck 系统告警：${alert.title}`;
   const detailLines: string[] = [alert.message];
   if (alert.details) {
@@ -1151,6 +1494,35 @@ export function buildSystemAlertDispatch(
   }
   const content = detailLines.join('\n');
 
+  const richReport: NotificationRichReport = {
+    kind: 'system_alert',
+    headerTitle: title,
+    severity,
+    alertType: 'system_alert',
+    appVersion: APP_VERSION,
+    planName: '系统运行监控',
+    triggerLabel: '系统监控告警',
+    batchId: null,
+    testedAtMs: nowMs,
+    testedAtFormatted,
+    timezone,
+    durationSec: null,
+    counts: {
+      total: 0,
+      healthy: 0,
+      abnormal: 0,
+      gfwBlocked: 0,
+      unreachable: 0,
+      degraded: 0,
+      indeterminate: 0,
+      recovered: 0,
+    },
+    quotaUsage: null,
+    nodeResults: [],
+    abnormalAnalysis: [],
+    plainSummary: content,
+  };
+
   const baseVars: Record<string, string | number | boolean | null> = {
     title,
     content,
@@ -1161,6 +1533,10 @@ export function buildSystemAlertDispatch(
     sourceId: alert.sourceId ?? null,
     timestamp: Math.floor(nowMs / 1000),
     isoTime: new Date(nowMs).toISOString(),
+    testedAt: testedAtFormatted,
+    quotaUsage: '',
+    totalCostUnits: 0,
+    appVersion: APP_VERSION,
   };
   if (alert.details) {
     for (const [k, v] of Object.entries(alert.details)) {
@@ -1183,6 +1559,7 @@ export function buildSystemAlertDispatch(
     content,
     severity,
     templateVars: { ...baseVars },
+    richReport,
     createdAt: nowMs,
   }));
 }

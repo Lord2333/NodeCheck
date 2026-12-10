@@ -1,3 +1,4 @@
+import { APP_VERSION } from '@nodecheck/shared';
 import { and, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -7,12 +8,17 @@ import {
   notificationPolicies,
 } from '../../db/schema';
 import { sendNotificationToChannel } from '../../notifications/channels';
+import {
+  formatRichTestTimestamp,
+  type NotificationRichReport,
+} from '../../notifications/rich-format';
 import { decryptSecret, encryptSecret } from '../../security/crypto';
 import {
   ApiError,
   type ApiAppEnv,
   hasSecretFieldInConfig,
   isPlainObject,
+  loadRuntimeSettingsDoc,
   maskSensitiveRecord,
   ok,
   parseJsonBody,
@@ -340,6 +346,47 @@ export function createNotificationsRoutes(): Hono<ApiAppEnv> {
       throw new ApiError(500, 'DECRYPT_FAILED', 'Failed to decrypt notification channel configuration');
     }
 
+    const runtimeSettings = await loadRuntimeSettingsDoc(db);
+    const timezone = runtimeSettings.defaultTimezone || 'Asia/Shanghai';
+    const testedAtFormatted = formatRichTestTimestamp(nowMs, timezone);
+    const testTitle = body.title ?? 'NodeCheck Test Notification';
+    const testContent =
+      body.content ??
+      `NodeCheck ${APP_VERSION} 通道连通性测试通知。\n通道名称：${channel.name}\n测试时间：${testedAtFormatted}\n本次消耗额度：0 额度（通道连通性测试）`;
+    const testRichReport: NotificationRichReport = {
+      kind: 'test',
+      headerTitle: testTitle,
+      severity: 'info',
+      alertType: 'test',
+      appVersion: APP_VERSION,
+      planName: `通道测试 · ${channel.name}`,
+      triggerLabel: '通道连通性测试',
+      batchId: null,
+      testedAtMs: nowMs,
+      testedAtFormatted,
+      timezone,
+      durationSec: null,
+      counts: {
+        total: 0,
+        healthy: 0,
+        abnormal: 0,
+        gfwBlocked: 0,
+        unreachable: 0,
+        degraded: 0,
+        indeterminate: 0,
+        recovered: 0,
+      },
+      quotaUsage: {
+        totalCostUnits: 0,
+        totalTasks: 0,
+        byProvider: [],
+        summaryText: '0 额度（通道连通性测试）',
+      },
+      nodeResults: [],
+      abnormalAnalysis: [],
+      plainSummary: testContent,
+    };
+
     const delivery = await sendNotificationToChannel(
       {
         id: channel.id,
@@ -348,12 +395,17 @@ export function createNotificationsRoutes(): Hono<ApiAppEnv> {
         config,
       },
       {
-        title: body.title ?? 'NodeCheck Test Notification',
-        content:
-          body.content ??
-          `NodeCheck test notification sent at ${new Date(nowMs).toISOString()}.`,
+        title: testTitle,
+        content: testContent,
         alertType: 'test',
         severity: 'info',
+        templateVars: {
+          testedAt: testedAtFormatted,
+          quotaUsage: '0 额度（通道连通性测试）',
+          totalCostUnits: 0,
+          appVersion: APP_VERSION,
+        },
+        richReport: testRichReport,
       },
       {
         emailBinding: c.env.SEND_EMAIL,
