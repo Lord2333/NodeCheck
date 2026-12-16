@@ -8,6 +8,7 @@
 
 **Zero-Cost-First Multi-Region Node Endpoint Monitoring & Diagnostics Platform on Cloudflare Workers**
 
+[![Version](https://img.shields.io/badge/Version-V1.0.3-0EA5E9)](https://github.com/Lord2333/NodeCheck)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1%20%2B%20Queues-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
@@ -45,17 +46,19 @@
 
 <!-- Changelog convention: Keep detailed bullets ONLY for the Latest release. When adding a new release, condense the previous Latest release into a single sentence under "Previous Updates". -->
 
-### Latest Update — `v1.0.1` (2026-12-09)
+### Latest Update — `V1.0.3` (2026-12-10)
 
-- **Probe Providers Verified**: Completed live debugging and integration for both Globalping and BtProbe (`宝塔拨测`); both are now running smoothly.
-- **Project Logo**: After half an hour of relentless iteration, designed the official NodeCheck project logo and added it to the README header.
-- **UI Bug Fixes**: Squashed various minor display bugs across the console.
+- **System Update Checker & Navigation Polish**: Added server-side GitHub update checking (Releases API with `main/package.json` fallback and 6-hour D1 cache), a **System Update** card in `Settings → Security & Access`, header/sidebar **New Version** indicators, and renamed the submenu `IPv6 & Diagnostics` → `Network & Diagnostics`.
+- **One-Click Cloudflare Deploy & AI Deploy Prompt**: Added the official **Deploy to Cloudflare** button (with `cf` CLI pnpm-monorepo setup guidance), a copy-paste **AI Deployment Prompt**, and updated CLI deployment instructions to match `cloudflare.config.ts` & `cf` CLI.
+- **Diagnostics & Stability Fixes**: Added bulk **Manual Probe** (`POST /api/v1/nodes/check-now`) on the Nodes page, multi-select BtProbe node filtering in Settings, and live evidence auto-refresh fixes in the Node Detail drawer.
 
 ### Previous Updates
 
-- **`v1.0.0` (2026-12-08)**: Shipped the initial full-stack single-Worker release featuring the 23-table D1 schema, chunked Queues, 4 probe adapters + Go agent, deterministic 6-state verdict engine, 9-channel 3D notifications, Cost & Quota Calculator, and Cloudflare Access JWT.
-- **`v0.2.0` (2026-12-07)**: Finalized the Workers Free-first Plan B architecture (`V0.2.md`) after Builder Check review and broke implementation into 4 milestones / 14 TDD tasks.
-- **`v0.1.0` (2026-12-06)**: Established NodeCheck's initial concept around credential-free endpoint monitoring, three-object probing, 6-state verdicts, and multi-channel alerting (`V0.1.md`).
+- **`V1.0.2` (2026-12-10)**: Shipped console UI/UX upgrades including pinned sidebar & warning banners, level-2 `Settings` submenus, a floating Cost Calculator modal in Plans, rich-text formatting for Telegram/Feishu/WeCom/PushPlus alerts, and unified brand logos & favicons.
+- **`V1.0.1` (2026-12-09)**: Completed live debugging for Globalping and BtProbe (`宝塔拨测`), introduced the official NodeCheck project logo, and squashed minor UI display bugs.
+- **`V1.0.0` (2026-12-08)**: Shipped the initial full-stack single-Worker release featuring the 23-table D1 schema, chunked Queues, 4 probe adapters + Go agent, deterministic 6-state verdict engine, 9-channel 3D notifications, Cost & Quota Calculator, and Cloudflare Access JWT.
+- **`V0.2.0` (2026-12-07)**: Finalized the Workers Free-first Plan B architecture (`V0.2.md`) after Builder Check review and broke implementation into 4 milestones / 14 TDD tasks.
+- **`V0.1.0` (2026-12-06)**: Established NodeCheck's initial concept around credential-free endpoint monitoring, three-object probing, 6-state verdicts, and multi-channel alerting (`V0.1.md`).
 
 ---
 
@@ -131,34 +134,73 @@ flowchart LR
 
 ## Quick Start
 
-### Deploy to Cloudflare Workers
+### Option 1: One-Click Deploy to Cloudflare Workers
 
-Requires **Node.js ≥ 22**, **pnpm ≥ 10**, and an authenticated **Wrangler CLI** (`npx wrangler login`).
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Lord2333/NodeCheck)
+
+NodeCheck uses `cloudflare.config.ts` (`cf` CLI) inside a pnpm workspace monorepo. On the first deploy, `cf deploy` **automatically provisions** the D1 database (`nodecheck-db`) and Queues (`nodecheck-check-queue`, `nodecheck-dlq`) in your account:
+
+1. **Adjust Build & Deploy commands on the setup page** *(Cloudflare pre-fills root `npx cf` commands, which must target `@nodecheck/web` in this workspace)*:
+   - **Build command**: `pnpm build`
+   - **Deploy command**: `pnpm --filter @nodecheck/web exec cf deploy --prebuilt`
+2. **Apply D1 migrations (one-time)**: After the first deploy creates `nodecheck-db`, locate its Database ID in **Cloudflare Dashboard → Storage & Databases → D1** (or run `pnpm exec cf d1 list --name nodecheck-db`) and apply the SQL files under [`./migrations`](./migrations) via the D1 Console or `pnpm exec cf d1 migrations apply <DATABASE_ID>`.
+3. **Add 2 required Secrets**: Because `cf` repositories skip setup-page secret prompts, open **Workers & Pages → `<your-worker>` → Settings → Variables and Secrets** and add as **Secret**:
+   - `APP_MASTER_KEY` — random 32-byte Base64 key (generate via `openssl rand -base64 32`)
+   - `INIT_ADMIN_PASSWORD` — initial admin console password (change it after first login)
+   - *(Optional)* `CRON_SECRET` — only needed if your Free account's 5 Cron Triggers are full and you call `/api/v1/system/cron-webhook` externally.
+4. Visit `https://<your-worker>.workers.dev` (or bind a Custom Domain) and verify `GET /api/v1/health` returns `{"ok":true}`.
+
+### Option 2: Deploy with Your AI Assistant
+
+Send the following prompt to your AI coding assistant (e.g., Claude Code, Codex, Cursor, Antigravity, or any agent with terminal access) to deploy NodeCheck for you:
+
+> **Tip**: If you plan to do **secondary development / customization**, fork this repository first and replace `https://github.com/Lord2333/NodeCheck` in the prompt below with **your own repository URL**.
+
+```text
+Please help me deploy NodeCheck (https://github.com/Lord2333/NodeCheck) to my Cloudflare Workers account.
+(Note: If you plan to do secondary development, replace the repository URL above with your own repository URL before sending.)
+
+Follow these steps carefully:
+1. Clone the repository URL above and inspect package.json, cloudflare.config.ts, apps/web/cloudflare.config.ts, and migrations/*.sql.
+2. Verify Node.js >= 22.18, pnpm >= 10, and Cloudflare CLI authentication (`pnpm exec cf auth whoami`). If not logged in, guide me through `pnpm exec cf auth login` or using `CLOUDFLARE_API_TOKEN` without printing any token values.
+3. Before modifying config or deploying, ask me only for: (a) desired Worker name (default: nodecheck), (b) whether to bind a custom domain or use *.workers.dev, and (c) whether my Cloudflare Free account has already used all 5 Cron Triggers (if full, remove `triggers.scheduled` from cloudflare.config.ts and configure `CRON_SECRET` for external cron calls to `POST /api/v1/system/cron-webhook`).
+4. Run `pnpm install --frozen-lockfile`, `pnpm build`, and `pnpm run deploy` so `cf deploy` automatically provisions D1 (`nodecheck-db`) and Queues (`nodecheck-check-queue`, `nodecheck-dlq`).
+5. Find the created `nodecheck-db` Database ID via `pnpm exec cf d1 list --name nodecheck-db` and apply all remote migrations via `pnpm exec cf d1 migrations apply <DATABASE_ID>`.
+6. Generate a random 32-byte Base64 `APP_MASTER_KEY` and a strong `INIT_ADMIN_PASSWORD` (plus `CRON_SECRET` if needed), upload them securely via `pnpm --filter @nodecheck/web exec cf deploy --prebuilt --secrets-file <temp-env-file>` (or `cf workers secrets update`), and immediately delete the temporary secrets file. Never commit secrets to git.
+7. Verify `GET https://<deployed-url>/api/v1/health` succeeds, then give me the console URL, initial admin password, and quick post-login setup steps.
+```
+
+### Option 3: Manual CLI Deploy (`cf` CLI)
+
+Requires **Node.js ≥ 22.18**, **pnpm ≥ 10**, and an authenticated **Cloudflare CLI (`cf`)**.
 
 ```bash
-# 1. Install dependencies & build SPA + Worker
+# 1. Install dependencies & sign in to Cloudflare
 pnpm install --frozen-lockfile
+pnpm exec cf auth login
+
+# 2. Build & run initial deploy (auto-provisions nodecheck-db & Queues)
 pnpm build
+pnpm --filter @nodecheck/web exec cf deploy --prebuilt
 
-# 2. Create D1 database & Queues (copy the returned database_id into wrangler.jsonc)
-npx wrangler d1 create nodecheck-db
-npx wrangler queues create nodecheck-check-queue
-npx wrangler queues create nodecheck-dlq
+# 3. Find the auto-provisioned D1 Database ID & apply remote migrations
+pnpm exec cf d1 list --name nodecheck-db
+pnpm exec cf d1 migrations apply <DATABASE_ID>
 
-# 3. Update database_id and routes (or set workers_dev: true) in wrangler.jsonc, then migrate
-npx wrangler d1 migrations apply nodecheck-db --remote
+# 4. Upload required Secrets atomically (delete the temp file immediately)
+cat <<EOF > /tmp/nodecheck.secrets.env
+APP_MASTER_KEY=$(openssl rand -base64 32)
+INIT_ADMIN_PASSWORD=ChangeMe-StrongPassword-123!
+# CRON_SECRET=$(openssl rand -hex 24)   # Optional: external cron webhook
+EOF
+pnpm --filter @nodecheck/web exec cf deploy --prebuilt --secrets-file /tmp/nodecheck.secrets.env
+rm -f /tmp/nodecheck.secrets.env
 
-# 4. Configure required Secrets
-openssl rand -base64 32 | npx wrangler secret put APP_MASTER_KEY
-npx wrangler secret put INIT_ADMIN_PASSWORD
-openssl rand -hex 24 | npx wrangler secret put CRON_SECRET   # Optional: external cron webhook
-
-# 5. Deploy & verify
-npx wrangler deploy
+# 5. Verify health endpoint
 curl https://<your-domain>/api/v1/health
 ```
 
-> **Free 5-Cron limit full?** Remove `triggers.crons` from `wrangler.jsonc`, set `CRON_SECRET`, and call `POST /api/v1/system/cron-webhook` with header `X-Cron-Secret` every minute from any external cron service.
+> **Free 5-Cron limit full?** Remove `triggers.scheduled({ schedule: '* * * * *' })` from [`cloudflare.config.ts`](./cloudflare.config.ts), set `CRON_SECRET`, and call `POST /api/v1/system/cron-webhook` with header `X-Cron-Secret` every minute from any external cron service.
 
 ### Optional: Deploy a \$0 Self-Hosted Go Probe Agent
 
@@ -174,12 +216,11 @@ Expose over HTTPS (Caddy / Nginx / Cloudflare Tunnel) and register it under **Se
 ### Local Development & Testing
 
 ```bash
-pnpm --filter @nodecheck/web build
-printf "INIT_ADMIN_PASSWORD=DevPassword123!\nAPP_MASTER_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n" > .dev.vars
-npx wrangler d1 migrations apply nodecheck-db --local
-npx wrangler dev --local --port 8787
+printf "INIT_ADMIN_PASSWORD=DevPassword123!\nAPP_MASTER_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n" > apps/web/.dev.vars
+pnpm --filter @nodecheck/web exec cf d1 migrations apply nodecheck-db --local --dir ../../migrations
+pnpm dev
 
-# Run full automated test suites (43 Vitest + 2 Go tests)
+# Run full automated test suites (Vitest + Go)
 pnpm test && (cd packages/probe-agent && go test -v ./...)
 ```
 

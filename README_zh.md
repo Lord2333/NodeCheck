@@ -8,6 +8,7 @@
 
 **零成本优先的 Cloudflare Workers 多地区节点端点监测与诊断平台**
 
+[![Version](https://img.shields.io/badge/Version-V1.0.3-0EA5E9)](https://github.com/Lord2333/NodeCheck)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1%20%2B%20Queues-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
@@ -45,17 +46,19 @@
 
 <!-- 更新日志约定：仅「最新更新」保留详细要点；每次发布新版本时，将上一次的「最新更新」压缩为一句话移入下方「历史更新」。 -->
 
-### 最新更新 — `v1.0.1`（2026-12-09）
+### 最新更新 — `V1.0.3`（2026-12-10）
 
-- **拨测源调试跑通**：完成 Globalping 与宝塔拨测（BtProbe）真实接口调试，现已可正常运行。
-- **项目 Logo 设计**：经过半个小时的不断鞭策，正式完成项目 Logo 设计并添加到 README 顶部。
-- **显示问题修复**：修复了若干零零碎碎的页面显示 Bug。
+- **内置系统更新检测与导航优化**：新增 Worker 服务端 GitHub 版本检查（优先 Releases API，自动回退 `main/package.json`，D1 缓存 6 小时）、`系统设置 → 安全与访问`「系统更新」卡片及左上角/侧边栏「新版本」红点提醒，并将二级菜单「IPv6 与诊断」更名为「网络与诊断」。
+- **Cloudflare 一键部署与 AI 代部署提示词**：在 README 部署教程中新增官方 **Deploy to Cloudflare** 一键部署按钮（附 `cf` CLI Monorepo 配置说明）与可复制的 **AI 一键代部署提示词**，并同步更新 `cloudflare.config.ts` / `cf` CLI 命令行部署指南。
+- **诊断操作与稳定性修复**：节点管理页批量操作栏新增「手动拨测」（`POST /api/v1/nodes/check-now`）、设置页新增宝塔拨测节点多选过滤，并修复节点详情抽屉证据刷新与自动同步问题。
 
 ### 历史更新
 
-- **`v1.0.0`（2026-12-08）**：完成 NodeCheck 全栈单 Worker 正式发布，涵盖 23 表 D1、分片 Queues、4 大探针适配器与 Go 自建探针、6 态判定引擎、9 渠道三维通知、双维度成本计算器及 Cloudflare Access JWT。
-- **`v0.2.0`（2026-12-07）**：完成 Workers Free 优先的方案 B 架构设计与 Builder Check 审校修订（`V0.2.md`），并拆解为 4 阶段 / 14 项 TDD 实施计划。
-- **`v0.1.0`（2026-12-06）**：确立 NodeCheck 无凭据端点监测定位、三类检测对象拆分、6 态判定体系与多渠道通知框架初稿（`V0.1.md`）。
+- **`V1.0.2`（2026-12-10）**：完成控制台 UI/UX 全面升级，包括固定侧边栏与顶部提示条、系统设置二级子菜单、检测计划页悬浮成本计算器弹窗、Telegram/飞书/企业微信/PushPlus 富文本推送支持，以及统一的品牌 Logo 与 Favicon。
+- **`V1.0.1`（2026-12-09）**：完成 Globalping 与宝塔拨测（BtProbe）真实接口调试并正常运行，定稿项目官方 Logo 并修复若干页面显示问题。
+- **`V1.0.0`（2026-12-08）**：完成 NodeCheck 全栈单 Worker 正式发布，涵盖 23 表 D1、分片 Queues、4 大探针适配器与 Go 自建探针、6 态判定引擎、9 渠道三维通知、双维度成本计算器及 Cloudflare Access JWT。
+- **`V0.2.0`（2026-12-07）**：完成 Workers Free 优先的方案 B 架构设计与 Builder Check 审校修订（`V0.2.md`），并拆解为 4 阶段 / 14 项 TDD 实施计划。
+- **`V0.1.0`（2026-12-06）**：确立 NodeCheck 无凭据端点监测定位、三类检测对象拆分、6 态判定体系与多渠道通知框架初稿（`V0.1.md`）。
 
 ---
 
@@ -131,34 +134,73 @@ flowchart LR
 
 ## 快速开始
 
-### 部署到 Cloudflare Workers
+### 方式一：Cloudflare 一键部署
 
-前置条件：**Node.js ≥ 22**、**pnpm ≥ 10**，并已登录 **Wrangler CLI**（`npx wrangler login`）。
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Lord2333/NodeCheck)
+
+NodeCheck 基于 pnpm Monorepo 与 `cloudflare.config.ts`（`cf` CLI）构建。首次部署时，`cf deploy` 会**自动在你的账号下创建** D1 数据库（`nodecheck-db`）与 Queues 队列（`nodecheck-check-queue`、`nodecheck-dlq`）：
+
+1. **在 Cloudflare 部署配置页修改构建与部署命令** *（Cloudflare 默认会在仓库根目录填充 `npx cf` 命令，而本仓库需指向 `@nodecheck/web` 工作区）*：
+   - **Build command（构建命令）**：`pnpm build`
+   - **Deploy command（部署命令）**：`pnpm --filter @nodecheck/web exec cf deploy --prebuilt`
+2. **执行一次 D1 数据库迁移**：首次部署自动建库完成后，前往 **Cloudflare 控制台 → Storage & Databases → D1** 查看 `nodecheck-db` 的 Database ID（或在终端执行 `pnpm exec cf d1 list --name nodecheck-db`），将 [`./migrations`](./migrations) 下的 SQL 迁移导入（可在 D1 Console 直接执行，或运行 `pnpm exec cf d1 migrations apply <DATABASE_ID>`）。
+3. **补全 2 个必需 Secret**：使用 `cf` 的仓库不会在部署配置页弹出密钥输入框，请进入 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets**，选择类型 **Secret** 添加：
+   - `APP_MASTER_KEY` — 32 字节随机 Base64 主密钥（可通过 `openssl rand -base64 32` 生成）
+   - `INIT_ADMIN_PASSWORD` — 管理员初始登录密码（首次登录后建议修改）
+   - *（可选）* `CRON_SECRET` — 仅当 Free 账号 5 个 Cron 已用完、需通过外部定时服务调用 `/api/v1/system/cron-webhook` 时填写。
+4. 访问 `https://<你的Worker>.workers.dev`（或绑定自定义域名），确认 `GET /api/v1/health` 返回 `{"ok":true}` 即可登录使用。
+
+### 方式二：让 AI 帮你部署
+
+把下面这段话发给你的 AI（如 Claude Code、Codex、Cursor、Antigravity 等具备终端工具的 AI 助手），让它帮你完成部署：
+
+> **提示**：如果你需要进行**二次开发**，请先 Fork 本仓库，并将下面提示词中的仓库链接 `https://github.com/Lord2333/NodeCheck` 替换成**你自己的仓库地址**。
+
+```text
+请帮我把 NodeCheck（https://github.com/Lord2333/NodeCheck）部署到我的 Cloudflare Workers 账号上。
+（提示：如需二次开发，发送前请将上方仓库链接替换为自己的仓库地址。）
+
+请按以下步骤执行：
+1. 克隆上方指定的仓库，先检查 package.json、cloudflare.config.ts、apps/web/cloudflare.config.ts 以及 migrations/*.sql。
+2. 检查本地环境是否满足 Node.js >= 22.18、pnpm >= 10，并执行 `pnpm exec cf auth whoami` 检查 Cloudflare CLI 登录状态；如未登录，请引导我执行 `pnpm exec cf auth login` 或配置 `CLOUDFLARE_API_TOKEN`（切勿在输出中打印任何密钥或 Token）。
+3. 在修改配置或部署前，只向我确认 3 件事：(a) Worker 名称（默认 nodecheck）；(b) 绑定自定义域名还是先使用 *.workers.dev；(c) 我的 Cloudflare Free 账号 5 个 Cron Triggers 是否已用满（如已用满，请移除 cloudflare.config.ts 中的 `triggers.scheduled`，改配 `CRON_SECRET` 并告诉我如何通过外部定时服务每分钟调用 `POST /api/v1/system/cron-webhook`）。
+4. 依次执行 `pnpm install --frozen-lockfile`、`pnpm build`、`pnpm run deploy`，由 `cf deploy` 自动创建并绑定 D1（`nodecheck-db`）和 Queues（`nodecheck-check-queue`、`nodecheck-dlq`）。
+5. 通过 `pnpm exec cf d1 list --name nodecheck-db` 获取自动创建的 D1 Database ID，并执行 `pnpm exec cf d1 migrations apply <DATABASE_ID>` 完成远端建表与迁移。
+6. 为我随机生成 32 字节 Base64 格式的 `APP_MASTER_KEY` 和高强度 `INIT_ADMIN_PASSWORD`（如需外部 Cron 则一并生成 `CRON_SECRET`），通过 `pnpm --filter @nodecheck/web exec cf deploy --prebuilt --secrets-file <临时文件>`（或 `cf workers secrets update`）安全上传后立即删除临时文件，绝不将密钥提交到 Git。
+7. 请求 `GET https://<部署地址>/api/v1/health` 验证部署成功，最后汇总发给我控制台访问地址、初始管理员密码以及首次登录后的建议配置步骤。
+```
+
+### 方式三：手动命令行部署（`cf` CLI）
+
+前置条件：**Node.js ≥ 22.18**、**pnpm ≥ 10**，并登录 **Cloudflare CLI（`cf`）**。
 
 ```bash
-# 1. 安装依赖并构建前端与 Worker
+# 1. 安装依赖并登录 Cloudflare
 pnpm install --frozen-lockfile
+pnpm exec cf auth login
+
+# 2. 构建并首次部署（自动创建 nodecheck-db 与 Queues 队列）
 pnpm build
+pnpm --filter @nodecheck/web exec cf deploy --prebuilt
 
-# 2. 创建 D1 数据库与 Queues（将返回的 database_id 填入 wrangler.jsonc）
-npx wrangler d1 create nodecheck-db
-npx wrangler queues create nodecheck-check-queue
-npx wrangler queues create nodecheck-dlq
+# 3. 查询自动创建的 D1 Database ID 并执行远端迁移
+pnpm exec cf d1 list --name nodecheck-db
+pnpm exec cf d1 migrations apply <DATABASE_ID>
 
-# 3. 更新 wrangler.jsonc 中的 database_id 与 routes（无自定义域名可改用 workers_dev: true），执行迁移
-npx wrangler d1 migrations apply nodecheck-db --remote
+# 4. 一次性写入必需 Secrets（上传后立即删除临时文件）
+cat <<EOF > /tmp/nodecheck.secrets.env
+APP_MASTER_KEY=$(openssl rand -base64 32)
+INIT_ADMIN_PASSWORD=ChangeMe-StrongPassword-123!
+# CRON_SECRET=$(openssl rand -hex 24)   # 可选：外部 Cron Webhook 密钥
+EOF
+pnpm --filter @nodecheck/web exec cf deploy --prebuilt --secrets-file /tmp/nodecheck.secrets.env
+rm -f /tmp/nodecheck.secrets.env
 
-# 4. 写入必需 Secrets
-openssl rand -base64 32 | npx wrangler secret put APP_MASTER_KEY
-npx wrangler secret put INIT_ADMIN_PASSWORD
-openssl rand -hex 24 | npx wrangler secret put CRON_SECRET   # 可选：外部 Cron Webhook 密钥
-
-# 5. 部署并检查健康状态
-npx wrangler deploy
+# 5. 检查健康状态
 curl https://<你的域名>/api/v1/health
 ```
 
-> **Free 账号 5 个 Cron 已用完？** 删除 `wrangler.jsonc` 中的 `triggers.crons`，配置 `CRON_SECRET`，用任意外部免费定时服务每分钟携带 `X-Cron-Secret` 请求 `POST /api/v1/system/cron-webhook` 即可。
+> **Free 账号 5 个 Cron 已用完？** 删除 [`cloudflare.config.ts`](./cloudflare.config.ts) 中的 `triggers.scheduled({ schedule: '* * * * *' })`，配置 `CRON_SECRET`，用任意外部免费定时服务每分钟携带 `X-Cron-Secret` 请求 `POST /api/v1/system/cron-webhook` 即可。
 
 ### 可选：部署 \$0 自建 Go 探针
 
@@ -174,12 +216,11 @@ docker run -d --name nodecheck-agent --restart unless-stopped -p 127.0.0.1:8088:
 ### 本地开发与测试
 
 ```bash
-pnpm --filter @nodecheck/web build
-printf "INIT_ADMIN_PASSWORD=DevPassword123!\nAPP_MASTER_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n" > .dev.vars
-npx wrangler d1 migrations apply nodecheck-db --local
-npx wrangler dev --local --port 8787
+printf "INIT_ADMIN_PASSWORD=DevPassword123!\nAPP_MASTER_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n" > apps/web/.dev.vars
+pnpm --filter @nodecheck/web exec cf d1 migrations apply nodecheck-db --local --dir ../../migrations
+pnpm dev
 
-# 运行全量自动化测试（43 项 Vitest + 2 组 Go 测试）
+# 运行全量自动化测试（Vitest + Go）
 pnpm test && (cd packages/probe-agent && go test -v ./...)
 ```
 
